@@ -1,6 +1,6 @@
 # The design
 
-**For the owner's review.** None of it is built yet.
+**Version 1, approved at the owner's review on 2026-12-13.** None of the app is built yet.
 
 The schemas in [`schema/`](../schema) are this design's exact text, and their examples use only
 made-up servers. This document says what they mean and why.
@@ -16,7 +16,7 @@ made-up servers. This document says what they mean and why.
 - [7. Versions](#7-versions)
 - [8. What a server provides](#8-what-a-server-provides)
 - [9. Building, signing and installing](#9-building-signing-and-installing)
-- [Questions for the review](#questions-for-the-review)
+- [Decided at review, 2026-12-13](#decided-at-review-2026-12-13)
 
 ## What the app is
 
@@ -37,11 +37,23 @@ made-up servers. This document says what they mean and why.
 - A switch button on the bar moves to another pairing at any time.
 - Each pairing has its own key, token, profile, cookies and web storage. A page of one server never
   sees another's.
+- **How the iPad keeps them apart:**
+  - Each pairing's pages run in a web data store of their own, made with the identifier the pairing
+    is given (WebKit's `WKWebsiteDataStore(forIdentifier:)`). Its cookies and web storage stay
+    there, and last from one start to the next.
+  - Forgetting a pairing removes its store (`WKWebsiteDataStore.remove(forIdentifier:)`).
+  - The token is kept in the Keychain, never in a page's storage.
+  - Before iPadOS 17 there's only one lasting store, shared by every page, so that's the oldest
+    system the app supports (below).
 
 **Platforms.**
 - The iPad comes first, with the same code able to make a Mac app later.
+- **The oldest system is iPadOS 17,** the first with a lasting web data store per identifier
+  (Apple's documentation gives iOS and iPadOS 17.0, Mac Catalyst 17.0 and macOS 14.0). A Mac app
+  would need macOS 14.
 - An app for another platform speaks the same contract, so a server serves them all alike.
-- The licence, the store name, the platforms and their order are the owner's choices, still open.
+- The licence is the Apache License 2.0 (`LICENSE`). The store name, the platforms and their order
+  are the owner's choices, still open.
 
 "viewer" stands for the app's name until it's chosen. It appears in the Bonjour service type, the
 well-known paths, the page bridge's name and the schemas' `$id`, and changes there in one commit.
@@ -77,6 +89,24 @@ well-known paths, the page bridge's name and the schemas' `$id`, and changes the
 - **Typed:** the server's name, or `name:port`. A typed port is used. Without one, the app uses the
   port Bonjour advertises for that name, and if it has none, 443.
 - **Scanned:** a QR code of `<name>[:port] <6 digits>`, the same as typing them.
+- **Bonjour only where the server can advertise.** A server that can't, a small one written with a
+  language's standard library alone, is typed as `name:port` or scanned.
+
+**Local network access on the iPad.**
+- The first time the app works on the local network, the iPad asks the person to allow it. The app
+  does that on the pairing screen, by browsing Bonjour, so the question comes with its reason
+  beside it.
+- The app declares what it needs in its `Info.plist`:
+  - `NSLocalNetworkUsageDescription`, the reason the question shows;
+  - `NSBonjourServices`, listing `_viewer._tcp`.
+- **If the person refuses, the app can't reach a server on the same network at all,** typed or
+  scanned. Apple's technote TN3179 says outgoing TCP to a local network address needs this access.
+  The app's own requests are refused: the handshake, pairing, the channel and the talk path. Pages
+  in a web view are exempt, but the app can't pair without its own requests.
+- **What the app shows then:** "This app isn't allowed to reach devices on your network, so it
+  can't reach a server here. Allow it in Settings, under Privacy & Security, Local Network." A
+  button opens the app's own settings. A server reached through a router, a VPN or the internet
+  isn't on the local network, and still works.
 
 **Pairing, with the server's code** (`schema/pairing.schema.json`):
 1. **A TLS handshake only,** with nothing sent.
@@ -124,7 +154,9 @@ Every other path comes from the profile.
 - **`viewer`, `min_app`:** the profile's major version, and the oldest app version that can use it.
 - **`name`, `icon`, `theme`:**
   - `name` is the server's name in the app's title and its list of pairings.
-  - `icon` is one of the app's own icons, or a square PNG on the server.
+  - `icon` is one of the app's own icons, or a square PNG on the server. A PNG is drawn in one
+    colour on transparency, like a symbolic icon, and the app tints it with the theme's text
+    colour.
   - `theme` holds the bar's colours.
 - **`buttons`:** 1 to 8, in order. After them the app adds its own: the mic and the speaker when
   those features are on, the switch when there's more than one pairing, and its settings.
@@ -178,8 +210,10 @@ Bearer.
   - It's answered at once with the commands after `seq`, or after `wait_s` with none.
   - The first poll of a run has no `after`. It's given every command the server still holds for
     this device.
-  - A server holds a command for a device that isn't asking for at most 30 s. Then it tells its
-    agent the device didn't take it.
+  - **A command stays until a poll's `after` passes it, or its result comes.** So a poll's answer
+    lost on the way is given again by the next poll, which still asks after the old `seq`.
+  - A server holds a command that no poll has taken for at most 30 s. Then it tells its agent the
+    device didn't take it.
   - A changed `epoch` means the server started its numbering again, and the app takes every command
     given.
 - **`POST <channel.path>`** takes `events_post`, the app's events, oldest first. The server answers
@@ -301,7 +335,8 @@ A page checks `bridge` and `does`, never the app's version.
 ## 8. What a server provides
 
 - TLS with a key it keeps. The certificate may be self-signed and renewed, but its key stays.
-- The Bonjour advertisement.
+- The Bonjour advertisement, where it can advertise. Otherwise people type its `name:port`, or
+  scan its QR code.
 - A screen that shows its name and a 6-digit pairing code, good once for a few minutes. The code is
   ended after a few wrong tries.
 - `/.well-known/viewer/pair`, `/me` and `/profile`. The token is kept only as its hash, and any
@@ -323,18 +358,20 @@ A page checks `bridge` and `does`, never the app's version.
   to try it. The page bridge, the channel and the talk path are the more. A demo server comes before
   the first submission.
 
-## Questions for the review
+## Decided at review, 2026-12-13
 
-1. **The channel's transport.** *Recommended: the long poll for version 1.* It works through any
-   proxy, and every server and platform can speak it with what it already has. A WebSocket can come
-   later in a minor version, carrying the same messages.
-2. **Spoken lines only as `play`.** *Recommended: yes.* Each server keeps its own rules for what
-   is an alarm, and the app has one way to play.
-3. **The contract's paths under `/.well-known/viewer/`.** *Recommended: yes,* rather than short
-   paths like `/pair` that a server may already use for its own pages.
-4. **A typed name with no port:** *recommended: Bonjour's port, else 443.*
-5. **The Bonjour key hint,** the first 16 hex digits of the key's hash. *Recommended: yes.* It names
-   the server, which stays put, never the device.
-6. **No LAN broadcast in version 1.** *Recommended: none.* An iPad needs a special permission from
-   Apple to send one. Bonjour and the kept addresses find a server instead.
-7. **The placeholder name** "viewer", until the owner names the app.
+The owner approved this design as version 1, with each of these as recommended:
+
+1. **The channel's transport is a long poll** for version 1. It works through any proxy, and every
+   server and platform can speak it with what it already has. A WebSocket may come later in a
+   minor version, carrying the same messages.
+2. **A server's spoken lines come only as `play`.** Each server keeps its own rules for what is an
+   alarm, and the app has one way to play.
+3. **The contract's paths are under `/.well-known/viewer/`,** never short paths like `/pair` that a
+   server may use for its own pages.
+4. **A typed name with no port** uses the port Bonjour advertises for it, or else 443.
+5. **The Bonjour TXT record carries a key hint,** the first 16 hex digits of the key's hash. It
+   names the server, which stays put, never the device.
+6. **There's no LAN broadcast in version 1.** An iPad needs a special permission from Apple to send
+   one. Bonjour and the kept addresses find a server instead.
+7. **"viewer" is the placeholder name** until the owner names the app.
