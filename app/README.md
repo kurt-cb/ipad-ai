@@ -16,7 +16,8 @@ needed to change it.
   - A name that a Bonjour advertisement names takes the host name and port it advertises; any other
     name with no port takes 443. The pairing screen lists the servers it finds.
   - A found server is paired by its host name, such as `server.local`, never by an address of one
-    network link alone. An address with a zone is refused when typed.
+    network link alone. An address with a zone is refused when typed. A server whose advertisement
+    names a host the app can't pair by is listed with why.
   - Pairing again with a server keeps one pairing for it. With the same key, its pages' data
     stays. With another key at the same address, the old pairing goes whole, and the app says the
     key changed.

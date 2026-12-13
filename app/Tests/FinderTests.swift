@@ -46,6 +46,23 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(Finder.address(target: "2001:db8::10", port: 8443), ServerAddress(host: "2001:db8::10", port: 8443))
     }
 
+    func testAHostThatCantBePairedBySaysWhy() {
+        XCTAssertNotNil(Finder.unusable("fe80::1%en0").range(of: "Type the server's name or address instead"))
+    }
+
+    func testAResolveThatCantStartAnswersFailedSoItsTriedAgain() async throws {
+        var answers: [Resolver.Answer] = []
+        let resolver = Resolver(name: "Example", type: "not a service type", domain: "local.", interface: 0) {
+            answers.append($0)
+        }
+        let end = Date().addingTimeInterval(10)
+        while answers.isEmpty && Date() < end {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(answers, [.failed])
+        resolver.cancel()
+    }
+
     func testALocalNetworkRefusalIsKnown() {
         XCTAssertTrue(Finder.isPolicyDenied(.dns(Finder.policyDenied)))
         XCTAssertFalse(Finder.isPolicyDenied(.dns(-65537)))

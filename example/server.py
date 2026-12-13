@@ -171,7 +171,8 @@ class Devices:
 
 
 class Code:
-    """The pairing code on the server's screen: good once, for 5 minutes, and ended by 5 wrong tries."""
+    """The pairing code on the server's screen: good once, for its life (5 minutes unless the server is
+    given another), and ended by 5 wrong tries."""
 
     def __init__(self, life_s: float = CODE_LIFE_S):
         self.life_s = life_s

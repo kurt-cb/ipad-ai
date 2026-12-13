@@ -97,9 +97,9 @@ final class PageHost: NSObject, ObservableObject, WKNavigationDelegate, WKUIDele
     private var rules: WKContentRuleList?
     private var preparing: Task<Void, Never>?
     private var closed = false
-    /// The server presented another key than the pinned one: that's what's said, not the load that
-    /// fails after it.
-    private var keyRefused = false
+    /// The pages whose server presented another key than the pinned one: that's what's said for
+    /// each, not the load that fails after it.
+    private var keyRefused: Set<ObjectIdentifier> = []
 
     init(pairing: Pairing, profile: Profile, token: String?, stopped: StoppedLog) {
         self.pairing = pairing
@@ -205,7 +205,7 @@ final class PageHost: NSObject, ObservableObject, WKNavigationDelegate, WKUIDele
                  respondTo challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
         let (disposition, credential, presented) = Pin.answer(challenge, pin: pairing.pin)
         if disposition == .cancelAuthenticationChallenge, presented != nil {
-            keyRefused = true
+            keyRefused.insert(ObjectIdentifier(webView))
             words = ViewerError.unreachable(URLError(.cancelled), address: pairing.address, presented: presented,
                                             pin: pairing.pin)
         }
@@ -228,22 +228,20 @@ final class PageHost: NSObject, ObservableObject, WKNavigationDelegate, WKUIDele
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        said(error)
+        said(error, webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        said(error)
+        said(error, webView)
     }
 
-    private func said(_ error: Error) {
+    private func said(_ error: Error, _ webView: WKWebView) {
+        // The load a refused key ended was said already, whatever error it ends with.
+        if keyRefused.remove(ObjectIdentifier(webView)) != nil { return }
         let e = error as NSError
         // A navigation the app cancelled ends this way, and was said already.
         if e.domain == "WebKitErrorDomain" && e.code == 102 { return }
         if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
-        if keyRefused {
-            keyRefused = false
-            return
-        }
         words = ViewerError.unreachable(error, address: pairing.address, presented: nil, pin: nil)
     }
 
