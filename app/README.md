@@ -62,20 +62,32 @@ On a Mac, with XcodeGen installed:
 
     cd app && xcodegen generate && open Viewer.xcodeproj
 
-A push to main, or a tag, also signs the app and sends it to TestFlight, once the simulator's tests
-pass (the `testflight` job):
-- It reads five secrets that the repository's owner sets: `IOS_DIST_P12` (the distribution
-  certificate and key, as base64), `IOS_DIST_P12_PASSWORD`, `ASC_KEY_P8`, `ASC_KEY_ID` and
-  `ASC_ISSUER_ID` (an App Store Connect API key).
+A push to main, or a tag starting with `v`, also signs the app and sends it to TestFlight, once the
+simulator's tests pass (the `testflight` job):
+- It reads five secrets: `IOS_DIST_P12` (the distribution certificate and key, as base64),
+  `IOS_DIST_P12_PASSWORD`, `ASC_KEY_P8`, `ASC_KEY_ID` and `ASC_ISSUER_ID` (an App Store Connect API
+  key).
+  - The repository's owner keeps them in its `testflight` environment, which only main and tags
+    starting with `v` may use, and nowhere else.
+  - So a run on any other branch, or a pull request, gets none of them, even one that changes this
+    workflow.
 - The certificate goes into a keychain of the job's own, removed at its end. Nothing secret is
   written to the log or kept.
-- The archive is signed by Xcode's automatic signing with the API key, which makes the
-  certificates and profiles it needs, so the key needs the Admin role.
+- The archive is signed with Xcode's manual signing: the distribution certificate and an App Store
+  profile.
+  `tools/app_store_profile.py` gets the profile through the App Store Connect API with the job's
+  key:
+  - it uses an active profile for the bundle id that holds the certificate;
+  - otherwise it makes one, and changes nothing else in the account;
+  - no development certificate is ever needed.
+
+  The key's role must allow it to make profiles, as Admin does.
 - The build number is the run's number and its attempt, as `41.1`, so it rises with every run and
   every re-run.
 - The app's record in App Store Connect is the owner's to make, once. Without it the upload
   fails, and the check says so in words. It also says in words when a build number is used, an
-  agreement waits, the key is refused, or no certificate or profile can be found.
+  agreement waits, the key is refused, the certificate isn't the account's, the bundle id isn't
+  registered, or no certificate or profile can be found.
 - A branch or a pull request never signs anything. Its check archives the app unsigned, and checks
   the archive is the one TestFlight would get: its bundle id, name, build number, icon and export
   options.

@@ -57,6 +57,8 @@ jobs:
         run: |
           xcodebuild -version
           xcodegen --version
+          python3 --version
+          openssl version
       - name: the Xcode project, from app/project.yml
         run: cd app && xcodegen generate
       - name: the app, archived for iPad with no signing, as the TestFlight job archives it
@@ -80,7 +82,10 @@ jobs:
           check "export compliance" "$(info ITSAppUsesNonExemptEncryption)" "false"
           test -f "$app/Assets.car" || { echo "::error title=Archive::the app has no compiled assets"; exit 1; }
           plutil -lint app/ExportOptions.plist
-          check "the export's method" "$(/usr/libexec/PlistBuddy -c 'Print :method' app/ExportOptions.plist)" "app-store-connect"
+          export_option() { /usr/libexec/PlistBuddy -c "Print :$1" app/ExportOptions.plist; }
+          check "the export's method" "$(export_option method)" "app-store-connect"
+          check "the export's signing" "$(export_option signingStyle)" "manual"
+          check "the export's certificate" "$(export_option signingCertificate)" "Apple Distribution"
       - name: the app's tests, built for an iPad simulator
         run: |
           set -o pipefail
@@ -115,7 +120,9 @@ jobs:
   testflight:
     name: the iPad app, signed and sent to TestFlight
     needs: [tests, ipad]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    # The signing secrets are the testflight environment's, which only main and tags starting v may use.
+    environment: testflight
     runs-on: macos-latest
     timeout-minutes: 45
     concurrency:
@@ -137,6 +144,11 @@ jobs:
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: the Xcode project, from app/project.yml
         run: cd app && xcodegen generate
+      - name: the tools' versions
+        run: |
+          xcodebuild -version
+          python3 --version
+          openssl version
       - name: the distribution certificate, in a keychain of this job's own
         env:
           IOS_DIST_P12: ${{ secrets.IOS_DIST_P12 }}
@@ -156,8 +168,6 @@ jobs:
           rm -f "$RUNNER_TEMP/distribution.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          # A certificate Xcode makes while signing goes here, and is removed with this keychain.
-          security default-keychain -d user -s "$keychain"
           identity="$(security find-identity -v -p codesigning "$keychain" \
             | sed -n 's/.*"\(Apple Distribution: .*\)".*/\1/p' | head -1)"
           if [ -z "$identity" ]; then
@@ -169,6 +179,8 @@ jobs:
             echo "::error title=Signing::The distribution certificate names no team."; exit 1
           fi
           echo "::add-mask::$team"
+          # The certificate alone, which the App Store profile must hold.
+          security find-certificate -c "Apple Distribution" -p "$keychain" > "$RUNNER_TEMP/distribution.pem"
           echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           echo "TEAM_ID=$team" >> "$GITHUB_ENV"
       - name: the App Store Connect key, in a file of this job's own
@@ -177,17 +189,23 @@ jobs:
         run: |
           umask 077
           printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
-      - name: the archive, signed automatically with the App Store Connect key, with this run's build number
+      - name: the App Store profile, found or made with the App Store Connect key
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          python3 tools/app_store_profile.py --key "$RUNNER_TEMP/AuthKey.p8" \
+            --certificate "$RUNNER_TEMP/distribution.pem" --bundle-id "$BUNDLE_ID" > "$RUNNER_TEMP/profile.env" \
+            || { cat "$RUNNER_TEMP/profile.env"; exit 1; }
+          cat "$RUNNER_TEMP/profile.env"
+          cat "$RUNNER_TEMP/profile.env" >> "$GITHUB_ENV"
+      - name: the archive, signed with the distribution certificate and that profile, with this run's build number
+        run: |
           set -o pipefail
           xcodebuild archive -project app/Viewer.xcodeproj -scheme Viewer -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Viewer.xcarchive" \
-            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
             OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             2>&1 | tee archive.log \
             || { python3 tools/testflight_words.py archive.log "$BUNDLE_ID"; python3 .github/annotate.py xcode archive.log; exit 1; }
@@ -198,16 +216,20 @@ jobs:
         run: |
           set -o pipefail
           cp app/ExportOptions.plist "$RUNNER_TEMP/ExportOptions.plist"
-          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" "$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" -c "Add :provisioningProfiles dict" \
+            -c "Add :provisioningProfiles:$BUNDLE_ID string $PROFILE_UUID" "$RUNNER_TEMP/ExportOptions.plist"
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Viewer.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
             -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee upload.log \
             || { python3 tools/testflight_words.py upload.log "$BUNDLE_ID"; python3 .github/annotate.py xcode upload.log; exit 1; }
           echo "Build $BUILD_NUMBER was sent to TestFlight."
-      - name: the keychain, the key and the archive, removed
+      - name: the keychain, the key, the profile and the archive, removed
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/ExportOptions.plist" \
-            "$RUNNER_TEMP/Viewer.xcarchive" "$RUNNER_TEMP/export" archive.log upload.log
+          rm -rf "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/distribution.pem" \
+            "$RUNNER_TEMP/profile.env" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/Viewer.xcarchive" \
+            "$RUNNER_TEMP/export" archive.log upload.log \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID:-none}.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID:-none}.mobileprovision"

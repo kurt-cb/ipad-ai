@@ -26,18 +26,18 @@ KNOWN = [
     (re.compile(r"Cloud signing permission error|NOT_AUTHORIZED|Authentication credentials are missing or invalid|"
                 r"(?:don't|do not|doesn't|does not) have (?:the )?(?:required )?(?:permission|access)|"
                 r"insufficient (?:permissions|privileges)", re.I),
-     "App Store Connect refused the job's key, so nothing was signed or uploaded. The key in the "
-     "secrets ASC_KEY_P8, ASC_KEY_ID and ASC_ISSUER_ID must be current, with the Admin role, since "
-     "signing makes certificates and profiles. The account's holder checks it under Users and "
-     "Access, then Integrations, and runs this job again."),
+     "App Store Connect refused the job's key, so nothing was uploaded. The key in the secrets "
+     "ASC_KEY_P8, ASC_KEY_ID and ASC_ISSUER_ID must be current, with a role that may make profiles, "
+     "such as the Admin role. The account's holder checks it under Users and Access, then "
+     "Integrations, and runs this job again."),
     (re.compile(r"No signing certificate|doesn't include signing certificate|"
                 r"maximum (?:allowed )?number of .{0,40}certificates|"
                 r"No profiles? for '|No provisioning profiles? .{0,60}(?:found|matching)|"
-                r"Automatic signing cannot (?:update|register)", re.I),
+                r"Automatic signing cannot (?:update|register)|is Xcode managed", re.I),
      "Xcode found no certificate or profile it could sign the app with, so nothing was uploaded. The "
      "account's holder checks Certificates, Identifiers & Profiles: the distribution certificate in "
-     "the secret IOS_DIST_P12 must still be valid, the bundle id {bundle} registered, and room left "
-     "for a development certificate. Then run this job again."),
+     "the secret IOS_DIST_P12 must still be valid, and the bundle id {bundle} registered. Then run "
+     "this job again."),
 ]
 
 

@@ -48,7 +48,9 @@ class TestFlightWordsTest(unittest.TestCase):
         for log in ('error: No signing certificate "iOS Distribution" found',
                     "error: No profiles for 'org.example.app' were found",
                     "You have already reached the maximum allowed number of Apple Development certificates.",
-                    "error: Automatic signing cannot update bundle identifier \"org.example.app\"."):
+                    "error: Automatic signing cannot update bundle identifier \"org.example.app\".",
+                    "error: Provisioning profile \"x\" is Xcode managed, but signing settings require a manually "
+                    "managed profile."):
             words = explain(log, BUNDLE)
             self.assertEqual(len(words), 1, log)
             self.assertIn("no certificate or profile", words[0])
