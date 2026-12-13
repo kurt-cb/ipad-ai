@@ -163,23 +163,28 @@ jobs:
           [ -n "$IOS_DIST_P12" ] || fail "The job can't see the secret IOS_DIST_P12. $where"
           [ -n "$IOS_DIST_P12_PASSWORD" ] || fail "The job can't see the secret IOS_DIST_P12_PASSWORD. $where"
           keychain="$RUNNER_TEMP/signing.keychain-db"
-          password="$(openssl rand -hex 24)"
+          password="$(openssl rand -hex 24)" || fail "The job couldn't make a password for its keychain."
           echo "::add-mask::$password"
-          python3 -c 'import base64, os, sys; sys.stdout.buffer.write(base64.b64decode(os.environ["IOS_DIST_P12"]))' \
+          python3 -I -c 'import base64, os, sys; sys.stdout.buffer.write(base64.b64decode(os.environ["IOS_DIST_P12"]))' \
             > "$RUNNER_TEMP/distribution.p12" 2> /dev/null \
             || fail "The secret IOS_DIST_P12 isn't base64 text. It holds the .p12 file in base64, its lines joined or not."
           said="$(security create-keychain -p "$password" "$keychain" 2>&1)" \
             || fail "A keychain couldn't be made for the job: $(oneline "$said")"
-          security set-keychain-settings -lut 3600 "$keychain"
+          said="$(security set-keychain-settings -lut 3600 "$keychain" 2>&1)" \
+            || fail "The job's keychain couldn't be set to stay unlocked: $(oneline "$said")"
           said="$(security unlock-keychain -p "$password" "$keychain" 2>&1)" \
             || fail "The job's keychain couldn't be unlocked: $(oneline "$said")"
           said="$(security import "$RUNNER_TEMP/distribution.p12" -k "$keychain" -P "$IOS_DIST_P12_PASSWORD" \
             -T /usr/bin/codesign -T /usr/bin/security 2>&1 > /dev/null)" \
-            || fail "The distribution certificate couldn't be imported ($(oneline "$said")). The secret IOS_DIST_P12_PASSWORD must be the password of the .p12 in IOS_DIST_P12."
+            || fail "The distribution certificate couldn't be imported ($(oneline "$said")). Either the secret IOS_DIST_P12_PASSWORD isn't the .p12's password, or IOS_DIST_P12 isn't the .p12 in base64."
           rm -f "$RUNNER_TEMP/distribution.p12"
           said="$(security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" 2>&1 > /dev/null)" \
             || fail "The job's keychain couldn't let codesign use the key: $(oneline "$said")"
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          others="$(security list-keychains -d user 2>&1 | tr -d '"')" \
+            || fail "The runner's keychains couldn't be listed: $(oneline "$others")"
+          # shellcheck disable=SC2086 # each keychain is its own word
+          said="$(security list-keychains -d user -s "$keychain" $others 2>&1)" \
+            || fail "The job's keychain couldn't be put first in the search list: $(oneline "$said")"
           identity="$(security find-identity -v -p codesigning "$keychain" 2> /dev/null \
             | sed -n 's/.*"\(Apple Distribution: .*\)".*/\1/p' | head -1 || true)"
           [ -n "$identity" ] || fail "The secret IOS_DIST_P12 holds no Apple Distribution certificate with its key."
