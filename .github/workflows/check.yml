@@ -29,3 +29,185 @@ jobs:
           set -o pipefail
           .venv/bin/python -m unittest discover -s example -v 2>&1 | tee example-tests.log \
             || { .venv/bin/python .github/annotate.py unittest example-tests.log; exit 1; }
+      - name: the tools' own tests
+        run: |
+          set -o pipefail
+          .venv/bin/python -m unittest discover -s tools/tests -v 2>&1 | tee tools-tests.log \
+            || { .venv/bin/python .github/annotate.py unittest tools-tests.log; exit 1; }
+
+  ipad:
+    name: the iPad app, built unsigned, and its tests on an iPad simulator
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BUNDLE_ID: io.github.kurt-cb.viewer
+      # A re-run is a new attempt, so it gets a build number App Store Connect hasn't seen.
+      BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: XcodeGen 2.49.1, checked against its sha256
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: the tools' versions
+        run: |
+          xcodebuild -version
+          xcodegen --version
+      - name: the Xcode project, from app/project.yml
+        run: cd app && xcodegen generate
+      - name: the app, archived for iPad with no signing, as the TestFlight job archives it
+        run: |
+          set -o pipefail
+          xcodebuild archive -project app/Viewer.xcodeproj -scheme Viewer -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Viewer.xcarchive" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee build.log \
+            || { python3 .github/annotate.py xcode build.log; exit 1; }
+      - name: the archive is what TestFlight is sent, and the export's options are read
+        run: |
+          set -eu
+          app="$RUNNER_TEMP/Viewer.xcarchive/Products/Applications/Viewer.app"
+          info() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist"; }
+          check() { test "$2" = "$3" || { echo "::error title=Archive::$1 is $2, not $3"; exit 1; }; }
+          check "the bundle id" "$(info CFBundleIdentifier)" "$BUNDLE_ID"
+          check "the name shown" "$(info CFBundleDisplayName)" "scratchpad-ai"
+          check "the build number" "$(info CFBundleVersion)" "$BUILD_NUMBER"
+          check "the icon" "$(info 'CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName')" "AppIcon"
+          check "export compliance" "$(info ITSAppUsesNonExemptEncryption)" "false"
+          test -f "$app/Assets.car" || { echo "::error title=Archive::the app has no compiled assets"; exit 1; }
+          plutil -lint app/ExportOptions.plist
+          check "the export's method" "$(/usr/libexec/PlistBuddy -c 'Print :method' app/ExportOptions.plist)" "app-store-connect"
+      - name: the app's tests, built for an iPad simulator
+        run: |
+          set -o pipefail
+          id=$(xcrun simctl list devices available --json | python3 tools/ipad-simulator.py)
+          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+          xcodebuild build-for-testing -project app/Viewer.xcodeproj -scheme Viewer -destination "id=$id" \
+            -derivedDataPath build 2>&1 | tee test-build.log \
+            || { python3 .github/annotate.py xcode test-build.log; exit 1; }
+          xcrun simctl boot "$id" || true
+          xcrun simctl bootstatus "$id" -b
+      - name: the example servers the tests pair with, whose codes last an hour
+        run: |
+          python3 tools/serve-examples.py 4 > "$RUNNER_TEMP/example-servers.txt" 2> "$RUNNER_TEMP/example-servers.log" &
+          for i in $(seq 1 600); do test -s "$RUNNER_TEMP/example-servers.txt" && break; sleep 1; done
+          test -s "$RUNNER_TEMP/example-servers.txt" || { cat "$RUNNER_TEMP/example-servers.log"; exit 1; }
+          echo "The example servers started in ${i} s."
+      - name: the app's tests, on the iPad simulator, pairing with the example servers
+        run: |
+          set -o pipefail
+          TEST_RUNNER_EXAMPLE_SERVERS="$(cat "$RUNNER_TEMP/example-servers.txt")" TEST_RUNNER_VIEWER_CHECK=1 \
+            xcodebuild test-without-building -project app/Viewer.xcodeproj -scheme Viewer \
+            -destination "id=$SIMULATOR" -derivedDataPath build 2>&1 | tee test.log \
+            || { python3 .github/annotate.py xcode test.log; exit 1; }
+      - name: no test skipped, since the check gives every test what it needs
+        run: |
+          skipped="$(grep -iE "^Test case .* skipped" test.log || true)"
+          if [ -n "$skipped" ]; then
+            printf '%s\n' "$skipped" | while IFS= read -r line; do echo "::error title=Skipped::$line"; done
+            exit 1
+          fi
+
+  testflight:
+    name: the iPad app, signed and sent to TestFlight
+    needs: [tests, ipad]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: macos-latest
+    timeout-minutes: 45
+    concurrency:
+      group: testflight
+      cancel-in-progress: false
+    env:
+      BUNDLE_ID: io.github.kurt-cb.viewer
+      # A re-run is a new attempt, so it gets a build number App Store Connect hasn't seen.
+      BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: XcodeGen 2.49.1, checked against its sha256
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: the Xcode project, from app/project.yml
+        run: cd app && xcodegen generate
+      - name: the distribution certificate, in a keychain of this job's own
+        env:
+          IOS_DIST_P12: ${{ secrets.IOS_DIST_P12 }}
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          printf '%s' "$IOS_DIST_P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/distribution.p12" -k "$keychain" -P "$IOS_DIST_P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security > /dev/null
+          rm -f "$RUNNER_TEMP/distribution.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # A certificate Xcode makes while signing goes here, and is removed with this keychain.
+          security default-keychain -d user -s "$keychain"
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(Apple Distribution: .*\)".*/\1/p' | head -1)"
+          if [ -z "$identity" ]; then
+            echo "::error title=Signing::IOS_DIST_P12 holds no Apple Distribution certificate and key."; exit 1
+          fi
+          echo "::add-mask::$identity"
+          team="$(printf '%s' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p')"
+          if [ -z "$team" ]; then
+            echo "::error title=Signing::The distribution certificate names no team."; exit 1
+          fi
+          echo "::add-mask::$team"
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "TEAM_ID=$team" >> "$GITHUB_ENV"
+      - name: the App Store Connect key, in a file of this job's own
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          umask 077
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+      - name: the archive, signed automatically with the App Store Connect key, with this run's build number
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild archive -project app/Viewer.xcodeproj -scheme Viewer -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Viewer.xcarchive" \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            2>&1 | tee archive.log \
+            || { python3 tools/testflight_words.py archive.log "$BUNDLE_ID"; python3 .github/annotate.py xcode archive.log; exit 1; }
+      - name: the upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          cp app/ExportOptions.plist "$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Viewer.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee upload.log \
+            || { python3 tools/testflight_words.py upload.log "$BUNDLE_ID"; python3 .github/annotate.py xcode upload.log; exit 1; }
+          echo "Build $BUILD_NUMBER was sent to TestFlight."
+      - name: the keychain, the key and the archive, removed
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/ExportOptions.plist" \
+            "$RUNNER_TEMP/Viewer.xcarchive" "$RUNNER_TEMP/export" archive.log upload.log
