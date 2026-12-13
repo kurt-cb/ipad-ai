@@ -1,0 +1,44 @@
+{
+  "viewer": 1,
+  "name": "Example Desk",
+  "icon": "chat",
+  "buttons": [
+    {
+      "id": "board",
+      "kind": "page",
+      "label": "Board",
+      "icon": "document",
+      "path": "/board",
+      "start": true
+    },
+    {
+      "id": "assistant",
+      "kind": "talk",
+      "label": "Assistant",
+      "icon": "chat",
+      "target": "assistant"
+    },
+    {
+      "id": "stop",
+      "kind": "action",
+      "label": "Stop",
+      "icon": "power",
+      "confirm": "Stop what the assistant is doing?"
+    }
+  ],
+  "features": {
+    "channel": {
+      "path": "/viewer/channel",
+      "wait_s": 20
+    },
+    "talk": {
+      "path": "/viewer/talk"
+    },
+    "voice": {},
+    "capture": {
+      "upload": "/viewer/photos",
+      "max_mb": 20
+    },
+    "screenshot": {}
+  }
+}

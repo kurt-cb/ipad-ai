@@ -1,0 +1,19 @@
+{
+  "viewer": 1,
+  "name": "X",
+  "buttons": [
+    {
+      "id": "ada",
+      "kind": "talk",
+      "label": "Ada",
+      "icon": "robot",
+      "target": "Ada",
+      "path": "/"
+    }
+  ],
+  "features": {
+    "talk": {
+      "path": "/talk"
+    }
+  }
+}

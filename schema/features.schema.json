@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://viewer.invalid/contract/v1/features.schema.json",
+  "title": "The bodies of the profile's features, version 1",
+  "description": "What the app sends to, and is answered by, the paths a profile's features name: the talk path, the blocked log, the addresses and the update. Validate a body with its own definition: {\"$ref\": \"features.schema.json#/$defs/talk_answer\"}.",
+  "$defs": {
+    "talk_answer": {
+      "type": "object",
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false,
+      "description": "200 to one part of a turn sent to the talk path. The turn's last part is answered with what was heard, or null.",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "heard": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4000
+        }
+      }
+    },
+    "blocked_post": {
+      "type": "object",
+      "required": [
+        "button",
+        "url",
+        "kind",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "description": "POST <blocked_log.path>: one address the app refused, or count of the same, and why. The server answers 204.",
+      "properties": {
+        "button": {
+          "$ref": "channel.schema.json#/$defs/button_id"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "description": "The address refused, as the page asked for it."
+        },
+        "kind": {
+          "enum": [
+            "navigation",
+            "fetch",
+            "certificate",
+            "bridge"
+          ]
+        },
+        "reason": {
+          "$ref": "channel.schema.json#/$defs/words"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "How many of the same refusal this one post stands for."
+        }
+      }
+    },
+    "update_answer": {
+      "type": "object",
+      "required": [
+        "available"
+      ],
+      "description": "200 to GET <update.path>: the app release the server carries, or why there's none.",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "available": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "available",
+          "version",
+          "code",
+          "sha256",
+          "size",
+          "path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "available": true,
+          "version": {
+            "$ref": "profile.schema.json#/$defs/version"
+          },
+          "code": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The release's number, which rises with every release."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "path": {
+            "$ref": "channel.schema.json#/$defs/path",
+            "description": "Where the release is fetched, through the pinned key."
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "available",
+          "why"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "available": true,
+          "why": {
+            "$ref": "channel.schema.json#/$defs/words"
+          }
+        }
+      }
+    },
+    "addresses_answer": {
+      "type": "object",
+      "required": [
+        "ok",
+        "addresses"
+      ],
+      "additionalProperties": false,
+      "description": "200 to GET <finder.addresses>: the server's own addresses, best first, as IP literals. The app keeps them, and tries them with the pinned key when the address it paired at stops answering.",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "addresses": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 45,
+            "pattern": "^[0-9A-Fa-f:.]+$"
+          }
+        }
+      }
+    }
+  }
+}

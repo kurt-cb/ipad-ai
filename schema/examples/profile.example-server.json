@@ -1,0 +1,86 @@
+{
+  "viewer": 1,
+  "min_app": "1.0.0",
+  "name": "Example Server",
+  "icon": "/viewer/icon.png",
+  "theme": {
+    "bar": "#20232A",
+    "text": "#E8EAED",
+    "accent": "#4C8BF5"
+  },
+  "buttons": [
+    {
+      "id": "home",
+      "kind": "page",
+      "label": "Home",
+      "icon": "home",
+      "path": "/",
+      "keep": "under",
+      "start": true
+    },
+    {
+      "id": "files",
+      "kind": "page",
+      "label": "Files",
+      "icon": "document",
+      "path": "/files/"
+    },
+    {
+      "id": "photos",
+      "kind": "page",
+      "label": "Photos",
+      "icon": "photos",
+      "path": "/photos/"
+    },
+    {
+      "id": "settings",
+      "kind": "page",
+      "label": "Settings",
+      "icon": "setup",
+      "path": "/settings"
+    }
+  ],
+  "features": {
+    "channel": {
+      "path": "/viewer/channel",
+      "wait_s": 25
+    },
+    "device_cookie": {
+      "name": "example_device",
+      "paths": [
+        "/photos/",
+        "/files/"
+      ]
+    },
+    "mic": {
+      "modes": [
+        "mute",
+        "ptt",
+        "open"
+      ],
+      "start": "mute"
+    },
+    "voice": {
+      "background": true
+    },
+    "capture": {
+      "upload": "/photos/upload",
+      "max_mb": 25
+    },
+    "screenshot": {
+      "report_path": "/feedback"
+    },
+    "bridge": {
+      "alias": "ExampleShell"
+    },
+    "blocked_log": {
+      "path": "/viewer/blocked"
+    },
+    "finder": {
+      "addresses": "/viewer/addresses"
+    },
+    "update": {
+      "path": "/viewer/app"
+    }
+  }
+}

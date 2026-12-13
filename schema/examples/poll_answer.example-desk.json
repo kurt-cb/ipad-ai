@@ -1,0 +1,45 @@
+{
+  "ok": true,
+  "epoch": "2026-12-13T18-00-00Z",
+  "seq": 6,
+  "commands": [
+    {
+      "seq": 3,
+      "id": "a3",
+      "cmd": "show",
+      "args": {
+        "button": "board",
+        "path": "/board?doc=plan-v2"
+      }
+    },
+    {
+      "seq": 4,
+      "id": "a4",
+      "cmd": "overlay",
+      "args": {
+        "path": "/board/compare?left=1&right=2",
+        "title": "Before and after"
+      }
+    },
+    {
+      "seq": 5,
+      "id": "a5",
+      "cmd": "view",
+      "args": {
+        "kind": "pdf",
+        "path": "/files/manual.pdf",
+        "page": 12
+      }
+    },
+    {
+      "seq": 6,
+      "id": "a6",
+      "cmd": "view",
+      "args": {
+        "kind": "text",
+        "text": "Step 3: tighten the clamp to 4 N m.",
+        "title": "Next"
+      }
+    }
+  ]
+}

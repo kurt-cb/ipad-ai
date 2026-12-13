@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "profile": {
+    "viewer": 1,
+    "name": "Example",
+    "buttons": [
+      {
+        "id": "main",
+        "kind": "page",
+        "label": "Main",
+        "icon": "home",
+        "path": "/"
+      }
+    ]
+  }
+}

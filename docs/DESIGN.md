@@ -1,0 +1,340 @@
+# The design
+
+**For the owner's review.** None of it is built yet.
+
+The schemas in [`schema/`](../schema) are this design's exact text, and their examples use only
+made-up servers. This document says what they mean and why.
+
+- [What the app is](#what-the-app-is)
+- [The rules every part keeps](#the-rules-every-part-keeps)
+- [1. Finding a server and pairing with it](#1-finding-a-server-and-pairing-with-it)
+- [2. The profile](#2-the-profile)
+- [3. The agent channel](#3-the-agent-channel)
+- [4. The talk path](#4-the-talk-path)
+- [5. The page bridge](#5-the-page-bridge)
+- [6. The features' own requests](#6-the-features-own-requests)
+- [7. Versions](#7-versions)
+- [8. What a server provides](#8-what-a-server-provides)
+- [9. Building, signing and installing](#9-building-signing-and-installing)
+- [Questions for the review](#questions-for-the-review)
+
+## What the app is
+
+**One generic app that becomes the app of the server it pairs with.**
+- At pairing, the server gives it a **profile**: its name, the buttons on the app's bar, the pages
+  they show, and the features the app turns on for it.
+- **The server serves every screen.** The app shows the server's own web pages, so the app rarely
+  needs an update when the server changes.
+- **The app owns what a web page can't have,** or can't have safely:
+  - trust in exactly the server it paired with, with no certificate to install on the device;
+  - the mic, the speaker and the camera;
+  - a grab of the screen;
+  - a channel by which the server's agents (an AI assistant, a robot) act on what the person sees.
+
+**Several pairings.**
+- The app holds as many pairings as the person makes. It asks which to open when it starts, or
+  opens the only one.
+- A switch button on the bar moves to another pairing at any time.
+- Each pairing has its own key, token, profile, cookies and web storage. A page of one server never
+  sees another's.
+
+**Platforms.**
+- The iPad comes first, with the same code able to make a Mac app later.
+- An app for another platform speaks the same contract, so a server serves them all alike.
+- The licence, the store name, the platforms and their order are the owner's choices, still open.
+
+"viewer" stands for the app's name until it's chosen. It appears in the Bonjour service type, the
+well-known paths, the page bridge's name and the schemas' `$id`, and changes there in one commit.
+
+## The rules every part keeps
+
+- **The server decides what things mean, and the app does the mechanics.** The server says a line
+  is an alarm, and the app plays it as one. The server names a page, and the app shows it.
+- **Nothing leaves the paired server.**
+  - Every path in every body is a path on that server, from its root. The schemas refuse a scheme,
+    a leading `//`, a backslash and a space.
+  - Every request the app makes goes through the key it pinned at pairing.
+  - A page that tries to go elsewhere is stopped, and the app says where it tried to go and why.
+- **The person stays in charge.**
+  - No command turns on the mic or takes a photo. A photo is asked for, and the person takes it or
+    cancels.
+  - No command changes the mic's mode, the speaker switch, a setting or a pairing.
+  - No command silences an alarm.
+  - Anything shown over a page closes with one tap.
+  - Text a server sends is shown as plain text, never as HTML.
+- **A refusal is in words:** `{"ok": false, "error", "fix"}` with its HTTP status. The app shows the
+  words as they are.
+
+## 1. Finding a server and pairing with it
+
+**Finding it.**
+- **Bonjour.** A server advertises `_viewer._tcp` on its network.
+  - The instance name is the server's name, and the port is its TLS port.
+  - The TXT record is `v=1`, and `key=` with the first 16 hex digits of its key's hash, as a hint.
+    The handshake decides, never the hint.
+  - The pairing screen lists the servers it finds, to tap. A paired app looks there again when its
+    server's address changes.
+- **Typed:** the server's name, or `name:port`. A typed port is used. Without one, the app uses the
+  port Bonjour advertises for that name, and if it has none, 443.
+- **Scanned:** a QR code of `<name>[:port] <6 digits>`, the same as typing them.
+
+**Pairing, with the server's code** (`schema/pairing.schema.json`):
+1. **A TLS handshake only,** with nothing sent.
+   - The server's key is the SHA-256 of its certificate's SubjectPublicKeyInfo, in DER.
+   - No certificate authority is trusted, so a server's certificate may be self-signed. Its key
+     must stay the same when the certificate is renewed.
+2. **`POST /.well-known/viewer/pair` through that key,** with the code the server shows:
+   `pair_request` (`{code, name, kind, app}`). `app` names the app, its version, its platform and
+   the contract versions it speaks.
+3. **`201 pair_answer`:** `{ok, device, token, profile}`. The app keeps the key, the token, the
+   device's record and the profile. From then on it trusts only that key.
+
+   Any other answer is a `refusal`, shown as it is, and nothing is kept.
+
+The code is the proof that the person can read the server's own screen. The server makes it good
+once for a few minutes, and ends it after a few wrong tries: 5 minutes and 5 tries are a good
+choice.
+
+**At each start, and when the channel says `profile`:**
+- `GET /.well-known/viewer/me` gives `me_answer`.
+- `GET /.well-known/viewer/profile` gives `profile_answer`.
+- A `401` on either means the server no longer knows this device. The app says so, with "Pair
+  again".
+- Pairing again replaces the old pairing only once the new one has proved its key and its code.
+  Until then the old one stands.
+
+**The token:**
+- It goes as `Authorization: Bearer` on the app's own requests.
+- It goes as a cookie only to the pages the profile's `device_cookie` names. No other page sees it.
+- It is never put in a URL, logged or shown. The server keeps only its hash.
+
+**Reserved paths.** The contract's own paths are under `/.well-known/viewer/`, the standard place
+for a protocol's paths on any server (RFC 8615), so they never clash with a server's own pages.
+Every other path comes from the profile.
+
+## 2. The profile
+
+`schema/profile.schema.json`. The examples are `schema/examples/profile.*.json`:
+- Example Server: pages, the mic, the voice, photos and the rest;
+- Example Workshop: two robots as talk buttons;
+- Example Desk: an assistant, with an action button;
+- a minimal one.
+
+**The fields:**
+- **`viewer`, `min_app`:** the profile's major version, and the oldest app version that can use it.
+- **`name`, `icon`, `theme`:**
+  - `name` is the server's name in the app's title and its list of pairings.
+  - `icon` is one of the app's own icons, or a square PNG on the server.
+  - `theme` holds the bar's colours.
+- **`buttons`:** 1 to 8, in order. After them the app adds its own: the mic and the speaker when
+  those features are on, the switch when there's more than one pairing, and its settings.
+  - **`page`** shows `path`.
+    - `keep: "alive"`, the default, keeps the page loaded once it has been shown.
+    - `keep: "under"` loads it at the start and keeps it running beneath every other page, for a
+      page whose talk or timers must never stop.
+    - `start` marks the page the app opens on.
+  - **`talk`** sends the mic to `target` while it's held, or from one tap to the next with
+    `hold: false`. The target is the server's own name for a robot or an agent.
+  - **`action`** tells the server it was pressed, with the `pressed` event, after a yes to
+    `confirm` when it asks.
+- **Rules the schema can't say,** checked by the tests too:
+  - every `id` is unique;
+  - at most one button is `under`, and at most one has `start`;
+  - at least one button is a `page`;
+  - a `talk` button needs the `talk` feature.
+
+**The features.** Each is off unless it's named.
+
+| feature | what the app does |
+|---|---|
+| `channel` | asks `path` for commands, and posts its events there (section 3) |
+| `device_cookie` | gives the token as the cookie `name` to `paths` only |
+| `mic` | shows the mic button with these `modes` (mute, push to talk, open), starting at `start` the first time; the pages hear it through the bridge |
+| `talk` | sends a talk button's turns to `path` (section 4) |
+| `voice` | plays the channel's `play` commands, and shows the speaker switch; with `background`, goes on asking with the screen off where the platform lets it |
+| `capture` | takes the channel's `capture` commands, and sends the photo to `upload` (section 6), at most `max_mb` |
+| `screenshot` | takes the channel's `screenshot` commands and the pages' `screenshot()`; grabs the screen just before it shows `report_path` |
+| `bridge` | gives the page bridge a second name, `alias` |
+| `blocked_log` | posts each address it stopped, and why, to `path` |
+| `finder` | keeps the server's own addresses from `addresses`, to find it when its address changes |
+| `update` | asks `path` for the app release the server carries, on a platform that installs an app from a server |
+
+**What no profile changes,** because it's built into the app:
+- the pairing screen and its steps;
+- the pinned key, and the lock to the paired server;
+- the platform's own prompts for the mic and the camera;
+- the native parts: the mic, the sound, alarms, the camera, the screen grab, the background work;
+- settings: the list of pairings, forgetting one, the stopped addresses, the version;
+- the limits on counts and lengths.
+
+## 3. The agent channel
+
+`schema/channel.schema.json`. A server's agents act on a device by **commands**. They learn from its
+**events** what the person sees and does.
+
+**The transport, version 1: a long poll over HTTPS,** through the pinned key, with the token as
+Bearer.
+- **`GET <channel.path>?after=<seq>&epoch=<epoch>`** is answered `poll_answer`.
+  - It's answered at once with the commands after `seq`, or after `wait_s` with none.
+  - The first poll of a run has no `after`. It's given every command the server still holds for
+    this device.
+  - A server holds a command for a device that isn't asking for at most 30 s. Then it tells its
+    agent the device didn't take it.
+  - A changed `epoch` means the server started its numbering again, and the app takes every command
+    given.
+- **`POST <channel.path>`** takes `events_post`, the app's events, oldest first. The server answers
+  `204`.
+- **One poll at a time per device.** A new one ends the one before, with an empty answer. A device
+  is connected while a poll waits, and for 10 s after one is answered.
+- **Failures:**
+  - A `401` stops the channel, with the pair-again words.
+  - No answer, or a `5xx`, is asked again after 1, 2, 4… seconds, up to 30.
+  - A proxy in front of the server must hold a request longer than `wait_s`.
+- **When the app asks:** while it's in front. With `voice.background`, also with the screen off,
+  where the platform lets an app.
+
+**Commands.**
+- The app does them in `seq` order, and answers each with exactly one `result`: `ok: true` with its
+  `data`, or `ok: false` with why, in words.
+- A server sends only the commands the app's `hello` listed in `does`. Any other is answered "this
+  app doesn't do that".
+
+| `cmd` | `args` | what the app does | result `data` |
+|---|---|---|---|
+| `show` | `button`, `path`? | shows that page button's page and, with `path`, takes it there | `{button, url}` |
+| `overlay` | `path`, `title`? | a page of the server's over whatever is shown; a new one replaces the one before | |
+| `close_overlay` | | closes it | |
+| `view` | `kind`: `image`, `pdf` or `text`; `path` or `text`; `page` for a PDF; `title`? | the app's own viewer over whatever is shown; a picture or a PDF is fetched through the key | |
+| `close_view` | | closes it | |
+| `note` | `text`, `seconds`? | a short note over what's shown; a new one replaces the one before | |
+| `screenshot` | `max_px`? | what the app shows now, without its bar | `screenshot_data`: a JPEG, in base64 |
+| `capture` | `prompt`, `caption`? | the prompt, with the camera and Cancel; the person's photo goes to `capture.upload` | `capture_data`: the upload's answer |
+| `play` | `audio`, `text`?, `urgency`, `alarm`, `silenceable`, `line`? | plays the line (below) | `play_data`: `played`, `muted` or `failed`, with why |
+| `stop_audio` | | stops what's playing | |
+| `reload` | `button`? | loads that page again, or every page | |
+| `profile` | | asks for the profile again, and applies it | |
+
+**`play`:**
+- The server decides, line by line and device by device, whether a line is an `alarm`, and whether
+  the speaker switch may keep it from playing (`silenceable`). The app keeps no alarm rules of its
+  own.
+- An alarm plays as the platform's alarm sound, through a silent mode where the platform allows.
+- A line the switch silences is answered `muted`, unplayed.
+- A line the platform kept from sounding is answered `muted` or `failed`, with why: the volume at
+  zero, a do-not-disturb mode, another app holding the sound. It's never answered `played`.
+- The sound is WAV or MPEG, by its `Content-Type`.
+
+**Events:**
+
+| `event` | when | what it carries |
+|---|---|---|
+| `hello` | the first post of a run, and after the epoch changes | the app, the device's model, the commands it does (`does`), the screen's size, whether it's in front |
+| `state` | when what's shown changes, at most once a second | the page button, its path, the overlay, the viewer, in front or not, the mic's mode, the speaker switch |
+| `result` | once for each command | `id`, `ok`, and `data`, or `error` and `fix` |
+| `pressed` | an action button was pressed, and confirmed when it asks | `button` |
+| `bye` | the app is closing, or forgetting this pairing | |
+
+## 4. The talk path
+
+A talk button's turn goes to the profile's `talk.path`, in parts, while the person talks:
+
+    POST <talk.path>?turn=<uuid>&target=<target>&part=<n>[&end=1]
+    Content-Type: application/octet-stream      16 kHz, mono, signed 16-bit little-endian PCM
+
+- Each part is at most 64 KB (2 s), numbered from 0.
+- Each is answered `talk_answer`. The last, with `end=1`, is answered with what was heard, or null.
+- The reply comes back as `play` on the channel.
+- A part out of order is refused with `409`, and the app ends the turn.
+- Only the person's press opens the mic.
+
+## 5. The page bridge
+
+The app gives the server's pages one object, **`window.Viewer`**. It's given only to frames of the
+paired server, before their own scripts run. With `bridge.alias` in the profile, it's given under
+that name too.
+
+| member | what |
+|---|---|
+| `bridge` | `1`, the bridge's version |
+| `does` | what this app gives this server's pages: `"mic"`, `"screenshot"`, `"voice"`, `"uploaded"` |
+| `onmic = function (state)` | the mic button: `"mute"`, `"ptt-down"`, `"ptt-up"`, `"open"`, `"open-muted"` |
+| `screenshot()` | a Promise of what the app shows now, as a PNG data URL, without its bar |
+| `screenshot({at: "report"})` | a Promise of the grab taken just before `screenshot.report_path` opened, once, or null |
+| `uploaded(name)` | tells the app that a file it gave the page (a photo just taken) has been sent, so it deletes its own copy |
+| `playsVoice` | `true` when the app plays the server's lines itself, so the page doesn't play them again |
+
+A page checks `bridge` and `does`, never the app's version.
+
+## 6. The features' own requests
+
+`schema/features.schema.json`:
+- **`capture.upload`:** `POST <upload>?caption=…&name=…&sha256=…`, with the photo, a JPEG, as the
+  request's body. The server answers with a JSON object for the photo, which reaches the agent as
+  `capture_data.photo`.
+- **`blocked_log.path`:** `blocked_post`, one address the app stopped, and why.
+  - The same refusal is counted per button, kind and origin. The first is posted at once, then at
+    most one post every 10 s carries the count.
+  - A post that fails is kept in the app's list of stopped addresses, and isn't tried again in a
+    loop.
+- **`finder.addresses`:** `addresses_answer`, the server's own addresses as IP literals.
+  - The app asks at each start, and keeps them.
+  - When the address it paired at stops presenting the key, it tries each of them with a handshake
+    only. The first that presents the pinned key is the server.
+- **`update.path`:** `update_answer`, the app release the server carries.
+  - The app installs it only when its `code` is higher than its own, and only after checking the
+    size and the `sha256`.
+  - It's only for a platform that installs apps from a server. The iPad installs from Apple only.
+
+## 7. Versions
+
+- Each part has a major number: `profile`, `channel` and `bridge`, all 1 here. The app sends them in
+  `pair_request.app.contract` and in `hello`.
+- **Within a major version, a server adds only optional fields.** The schemas are strict, for what
+  a server sends.
+- **The app ignores what it doesn't know:** a field, a feature, a button of an unknown kind (which
+  it logs).
+- **A new major number is a new contract.** An app that doesn't speak it says in words that the
+  server needs a newer app, and keeps the pairing.
+- **The app's own version is its own,** apart from any server's releases. A server names the
+  oldest it takes in `min_app`.
+
+## 8. What a server provides
+
+- TLS with a key it keeps. The certificate may be self-signed and renewed, but its key stays.
+- The Bonjour advertisement.
+- A screen that shows its name and a 6-digit pairing code, good once for a few minutes. The code is
+  ended after a few wrong tries.
+- `/.well-known/viewer/pair`, `/me` and `/profile`. The token is kept only as its hash, and any
+  device can be removed.
+- The profile, and the paths of the features it names.
+- Every refusal in words.
+
+## 9. Building, signing and installing
+
+- **Every push is built by GitHub's hosted runners.** This repository is public, so the macOS
+  runners cost nothing.
+  - The schemas' tests run on Linux.
+  - The app is built for the iPad unsigned, and its tests run on an iPad simulator, on macOS.
+- **No Mac is needed** to change the app. The Xcode project is made from a text file by XcodeGen.
+- **Signing, TestFlight and the App Store wait for the owner's Apple developer account.**
+  - Signing material lives only in the build service's secrets.
+  - An iPad installs a new version from Apple only, never from a server.
+- **Apple's review** wants an app that does more than show a website, and a server it can reach
+  to try it. The page bridge, the channel and the talk path are the more. A demo server comes before
+  the first submission.
+
+## Questions for the review
+
+1. **The channel's transport.** *Recommended: the long poll for version 1.* It works through any
+   proxy, and every server and platform can speak it with what it already has. A WebSocket can come
+   later in a minor version, carrying the same messages.
+2. **Spoken lines only as `play`.** *Recommended: yes.* Each server keeps its own rules for what
+   is an alarm, and the app has one way to play.
+3. **The contract's paths under `/.well-known/viewer/`.** *Recommended: yes,* rather than short
+   paths like `/pair` that a server may already use for its own pages.
+4. **A typed name with no port:** *recommended: Bonjour's port, else 443.*
+5. **The Bonjour key hint,** the first 16 hex digits of the key's hash. *Recommended: yes.* It names
+   the server, which stays put, never the device.
+6. **No LAN broadcast in version 1.** *Recommended: none.* An iPad needs a special permission from
+   Apple to send one. Bonjour and the kept addresses find a server instead.
+7. **The placeholder name** "viewer", until the owner names the app.

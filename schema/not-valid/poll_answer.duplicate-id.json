@@ -1,0 +1,19 @@
+{
+  "ok": true,
+  "epoch": "e",
+  "seq": 4,
+  "commands": [
+    {
+      "seq": 3,
+      "id": "c",
+      "cmd": "close_view",
+      "args": {}
+    },
+    {
+      "seq": 4,
+      "id": "c",
+      "cmd": "close_view",
+      "args": {}
+    }
+  ]
+}

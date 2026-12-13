@@ -1,0 +1,15 @@
+{
+  "code": "482 913",
+  "name": "Example iPad",
+  "kind": "ipad",
+  "app": {
+    "id": "com.example.viewer.app",
+    "version": "1.0.0",
+    "platform": "ipados",
+    "contract": {
+      "profile": 1,
+      "channel": 1,
+      "bridge": 1
+    }
+  }
+}

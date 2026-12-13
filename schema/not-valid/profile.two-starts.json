@@ -1,0 +1,22 @@
+{
+  "viewer": 1,
+  "name": "X",
+  "buttons": [
+    {
+      "id": "a",
+      "kind": "page",
+      "label": "Main",
+      "icon": "home",
+      "path": "/",
+      "start": true
+    },
+    {
+      "id": "b",
+      "kind": "page",
+      "label": "Main",
+      "icon": "home",
+      "path": "/",
+      "start": true
+    }
+  ]
+}

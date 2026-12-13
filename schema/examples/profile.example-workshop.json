@@ -1,0 +1,44 @@
+{
+  "viewer": 1,
+  "name": "Example Workshop",
+  "theme": {
+    "bar": "#1B1B1F",
+    "text": "#E6E1E5",
+    "accent": "#F2B84B"
+  },
+  "buttons": [
+    {
+      "id": "bench",
+      "kind": "page",
+      "label": "Bench",
+      "icon": "home",
+      "path": "/",
+      "start": true
+    },
+    {
+      "id": "ada",
+      "kind": "talk",
+      "label": "Ada",
+      "icon": "robot",
+      "target": "Ada"
+    },
+    {
+      "id": "bo",
+      "kind": "talk",
+      "label": "Bo",
+      "icon": "robot",
+      "target": "Bo",
+      "hold": false
+    }
+  ],
+  "features": {
+    "channel": {
+      "path": "/viewer/channel"
+    },
+    "talk": {
+      "path": "/viewer/talk"
+    },
+    "voice": {},
+    "screenshot": {}
+  }
+}

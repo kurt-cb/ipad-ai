@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "epoch": "e",
+  "seq": 1,
+  "commands": [
+    {
+      "seq": 1,
+      "id": "c1",
+      "cmd": "mic_on",
+      "args": {}
+    }
+  ]
+}

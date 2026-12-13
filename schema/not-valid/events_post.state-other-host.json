@@ -1,0 +1,12 @@
+{
+  "events": [
+    {
+      "event": "state",
+      "button": "main",
+      "url": "https://example.com/",
+      "overlay": null,
+      "view": null,
+      "foreground": true
+    }
+  ]
+}

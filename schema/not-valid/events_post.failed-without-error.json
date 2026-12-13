@@ -1,0 +1,9 @@
+{
+  "events": [
+    {
+      "event": "result",
+      "id": "c1",
+      "ok": false
+    }
+  ]
+}

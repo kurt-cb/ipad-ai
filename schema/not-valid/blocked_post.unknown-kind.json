@@ -1,0 +1,6 @@
+{
+  "button": "main",
+  "url": "https://example.net/",
+  "kind": "popup",
+  "reason": "Not this server's address."
+}

@@ -1,0 +1,7 @@
+{
+  "button": "home",
+  "url": "https://tracker.example.net/pixel.gif",
+  "kind": "fetch",
+  "reason": "Not this server's address: the app is paired with https://example.org.",
+  "count": 3
+}

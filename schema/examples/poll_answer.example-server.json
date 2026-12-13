@@ -1,0 +1,71 @@
+{
+  "ok": true,
+  "epoch": "b7e1",
+  "seq": 47,
+  "commands": [
+    {
+      "seq": 41,
+      "id": "c41",
+      "cmd": "show",
+      "args": {
+        "button": "files",
+        "path": "/files/?folder=manuals"
+      }
+    },
+    {
+      "seq": 42,
+      "id": "c42",
+      "cmd": "view",
+      "args": {
+        "kind": "image",
+        "path": "/photos/2f9c1e3d4b5a6978",
+        "title": "The boiler's gauge"
+      }
+    },
+    {
+      "seq": 43,
+      "id": "c43",
+      "cmd": "screenshot",
+      "args": {
+        "max_px": 1568
+      }
+    },
+    {
+      "seq": 44,
+      "id": "c44",
+      "cmd": "capture",
+      "args": {
+        "prompt": "Show me the label on the back of the boiler.",
+        "caption": "Boiler label"
+      }
+    },
+    {
+      "seq": 45,
+      "id": "c45",
+      "cmd": "play",
+      "args": {
+        "audio": "/viewer/voice/1042.wav",
+        "text": "The freezer's door has been open for ten minutes.",
+        "urgency": "danger",
+        "alarm": true,
+        "silenceable": false,
+        "line": 1042
+      }
+    },
+    {
+      "seq": 46,
+      "id": "c46",
+      "cmd": "note",
+      "args": {
+        "text": "The assistant is reading the manual.",
+        "seconds": 10
+      }
+    },
+    {
+      "seq": 47,
+      "id": "c47",
+      "cmd": "close_view",
+      "args": {}
+    }
+  ]
+}

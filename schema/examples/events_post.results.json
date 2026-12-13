@@ -1,0 +1,49 @@
+{
+  "events": [
+    {
+      "event": "result",
+      "id": "c41",
+      "ok": true,
+      "data": {
+        "button": "files",
+        "url": "/files/?folder=manuals"
+      }
+    },
+    {
+      "event": "result",
+      "id": "c42",
+      "ok": true
+    },
+    {
+      "event": "result",
+      "id": "c44",
+      "ok": false,
+      "error": "The person cancelled the photo.",
+      "fix": "Ask again if it's still needed."
+    },
+    {
+      "event": "result",
+      "id": "c45",
+      "ok": true,
+      "data": {
+        "result": "muted",
+        "why": "The tablet's alarm volume is at zero."
+      }
+    },
+    {
+      "event": "state",
+      "button": "files",
+      "url": "/files/?folder=manuals",
+      "overlay": null,
+      "view": "image",
+      "foreground": true
+    },
+    {
+      "event": "pressed",
+      "button": "stop"
+    },
+    {
+      "event": "bye"
+    }
+  ]
+}

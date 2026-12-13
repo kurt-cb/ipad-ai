@@ -1,0 +1,12 @@
+{
+  "viewer": 1,
+  "name": "X",
+  "buttons": [
+    {
+      "id": "stop",
+      "kind": "action",
+      "label": "Stop",
+      "icon": "power"
+    }
+  ]
+}

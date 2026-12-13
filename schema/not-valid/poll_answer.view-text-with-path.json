@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "epoch": "e",
+  "seq": 1,
+  "commands": [
+    {
+      "seq": 1,
+      "id": "c1",
+      "cmd": "view",
+      "args": {
+        "kind": "text",
+        "text": "hi",
+        "path": "/x"
+      }
+    }
+  ]
+}

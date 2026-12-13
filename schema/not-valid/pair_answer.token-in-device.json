@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "device": {
+    "id": "3f9a0c2b7d1e4a56",
+    "name": "iPad",
+    "token": "EXAMPLE-this-is-not-a-token-0000000000000"
+  },
+  "token": "EXAMPLE-this-is-not-a-token-0000000000000",
+  "profile": {
+    "viewer": 1,
+    "name": "Example",
+    "buttons": [
+      {
+        "id": "main",
+        "kind": "page",
+        "label": "Main",
+        "icon": "home",
+        "path": "/"
+      }
+    ]
+  }
+}

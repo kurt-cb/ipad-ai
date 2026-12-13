@@ -1,0 +1,14 @@
+{
+  "viewer": 1,
+  "name": "X",
+  "buttons": [
+    {
+      "id": "main",
+      "kind": "page",
+      "label": "Main",
+      "icon": "home",
+      "path": "/",
+      "target": "Ada"
+    }
+  ]
+}

@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://viewer.invalid/contract/v1/pairing.schema.json",
+  "title": "Pairing the viewer app with a server, version 1",
+  "description": "The bodies of POST /.well-known/viewer/pair, GET /.well-known/viewer/me and GET /.well-known/viewer/profile, and a refusal. Every one goes through the key the app pinned. Validate a body with its own definition: {\"$ref\": \"pairing.schema.json#/$defs/pair_answer\"}.",
+  "$defs": {
+    "pair_request": {
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 128,
+          "description": "The code the server shows: six digits, which may be typed with spaces or dashes."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "What the device calls itself. The server may list it by another name."
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,15}$",
+          "description": "The device's kind, as android, ipad, iphone or mac."
+        },
+        "app": {
+          "$ref": "#/$defs/app"
+        }
+      }
+    },
+    "app": {
+      "type": "object",
+      "required": [
+        "id",
+        "version",
+        "contract"
+      ],
+      "additionalProperties": false,
+      "description": "Which app is asking, and which versions of this contract it speaks.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "$ref": "profile.schema.json#/$defs/version"
+        },
+        "platform": {
+          "enum": [
+            "android",
+            "ios",
+            "ipados",
+            "macos",
+            "windows",
+            "linux"
+          ]
+        },
+        "contract": {
+          "type": "object",
+          "required": [
+            "profile",
+            "channel",
+            "bridge"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "profile": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "channel": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "bridge": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "description": "The server's record of this device. It never holds the token.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "paired_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_seen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "not": {
+        "required": [
+          "token"
+        ]
+      }
+    },
+    "pair_answer": {
+      "type": "object",
+      "required": [
+        "ok",
+        "device",
+        "token",
+        "profile"
+      ],
+      "additionalProperties": false,
+      "description": "201: the device is paired. The token is given this once; the app keeps it private and sends it as Authorization: Bearer.",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        },
+        "token": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._~+/=-]{20,256}$"
+        },
+        "profile": {
+          "$ref": "profile.schema.json"
+        }
+      }
+    },
+    "me_answer": {
+      "type": "object",
+      "required": [
+        "ok",
+        "device"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "device": {
+          "$ref": "#/$defs/device"
+        }
+      }
+    },
+    "profile_answer": {
+      "type": "object",
+      "required": [
+        "ok",
+        "profile"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "profile": {
+          "$ref": "profile.schema.json"
+        }
+      }
+    },
+    "refusal": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "additionalProperties": false,
+      "description": "Any refusal, with its HTTP status: what's wrong, and what to do, in words the app shows as they are.",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "fix": {
+          "type": "string",
+          "maxLength": 1000
+        }
+      }
+    }
+  }
+}

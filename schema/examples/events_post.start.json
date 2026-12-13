@@ -1,0 +1,48 @@
+{
+  "events": [
+    {
+      "event": "hello",
+      "app": {
+        "id": "com.example.viewer.app",
+        "version": "1.0.0",
+        "platform": "ipados",
+        "contract": {
+          "profile": 1,
+          "channel": 1,
+          "bridge": 1
+        }
+      },
+      "model": "Apple iPad (A16)",
+      "does": [
+        "show",
+        "overlay",
+        "close_overlay",
+        "view",
+        "close_view",
+        "note",
+        "screenshot",
+        "capture",
+        "play",
+        "stop_audio",
+        "reload",
+        "profile"
+      ],
+      "screen": {
+        "width": 1180,
+        "height": 820,
+        "scale": 2
+      },
+      "foreground": true
+    },
+    {
+      "event": "state",
+      "button": "home",
+      "url": "/",
+      "overlay": null,
+      "view": null,
+      "foreground": true,
+      "mic": "mute",
+      "speaker": "on"
+    }
+  ]
+}

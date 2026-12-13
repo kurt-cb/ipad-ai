@@ -1,0 +1,872 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://viewer.invalid/contract/v1/channel.schema.json",
+  "title": "The agent channel between a server and the viewer app, version 1",
+  "description": "The server gives the app commands; the app answers each one, and tells the server what it shows and what the person pressed. GET on the channel's path answers a poll; POST on it takes the app's events. The bodies of the profile's other features are in features.schema.json. Validate a body with its own definition: {\"$ref\": \"channel.schema.json#/$defs/poll_answer\"}.",
+  "$defs": {
+    "path": {
+      "$ref": "profile.schema.json#/$defs/path"
+    },
+    "button_id": {
+      "$ref": "profile.schema.json#/$defs/button_id"
+    },
+    "words": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "poll_answer": {
+      "type": "object",
+      "required": [
+        "ok",
+        "epoch",
+        "seq",
+        "commands"
+      ],
+      "additionalProperties": false,
+      "description": "200 to GET <channel>?after=<seq>&epoch=<epoch>: the commands after that one, or none once the wait is over.",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "epoch": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "Changes whenever the server's numbering starts again. An app holding another epoch takes every command given, whatever its seq."
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The last command's number in this epoch. The app asks after it next."
+        },
+        "commands": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/command"
+          }
+        }
+      }
+    },
+    "command": {
+      "type": "object",
+      "required": [
+        "seq",
+        "id",
+        "cmd",
+        "args"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "The app answers with a result carrying this id, once."
+        },
+        "cmd": {
+          "enum": [
+            "show",
+            "overlay",
+            "close_overlay",
+            "view",
+            "close_view",
+            "note",
+            "screenshot",
+            "capture",
+            "play",
+            "stop_audio",
+            "reload",
+            "profile"
+          ]
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "show"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/show"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "overlay"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/overlay"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "view"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/view"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "note"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/note"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "screenshot"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/screenshot"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "capture"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/capture"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "play"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/play"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "const": "reload"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/reload"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cmd": {
+                "enum": [
+                  "close_overlay",
+                  "close_view",
+                  "stop_audio",
+                  "profile"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "args": {
+                "$ref": "#/$defs/nothing"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "nothing": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "show": {
+      "type": "object",
+      "required": [
+        "button"
+      ],
+      "additionalProperties": false,
+      "description": "Show a page button's page, and with path, take that page there.",
+      "properties": {
+        "button": {
+          "$ref": "#/$defs/button_id"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        }
+      }
+    },
+    "overlay": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false,
+      "description": "A page of the server's over whatever is shown. One tap closes it. A new one replaces the one before.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        }
+      }
+    },
+    "view": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "description": "The app's own viewer over whatever is shown: a picture or a PDF from the server, or plain text. One tap closes it.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "image",
+            "pdf",
+            "text"
+          ]
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "image",
+                  "pdf"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "text": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "page": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text"
+            ],
+            "properties": {
+              "path": false
+            }
+          }
+        }
+      ]
+    },
+    "note": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false,
+      "description": "A short note over what's shown, as plain text. A new one replaces the one before.",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 120,
+          "description": "Gone by itself after this. Without it, it stays until tapped."
+        }
+      }
+    },
+    "screenshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_px": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2048,
+          "default": 1568,
+          "description": "The longer side's most."
+        }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "required": [
+        "prompt"
+      ],
+      "additionalProperties": false,
+      "description": "Ask the person for a photo: the prompt with the camera, and Cancel. Only the person takes it.",
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Sent with the photo."
+        }
+      }
+    },
+    "play": {
+      "type": "object",
+      "required": [
+        "audio",
+        "urgency",
+        "alarm",
+        "silenceable"
+      ],
+      "additionalProperties": false,
+      "description": "Play one line. The server decides what is an alarm and what the speaker switch may silence.",
+      "properties": {
+        "audio": {
+          "$ref": "#/$defs/path",
+          "description": "The sound, WAV or MPEG by its Content-Type."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "What it says, shown while it plays."
+        },
+        "urgency": {
+          "enum": [
+            "note",
+            "warning",
+            "danger"
+          ]
+        },
+        "alarm": {
+          "type": "boolean",
+          "description": "Plays as the platform's alarm sound, through a silent mode where the platform allows."
+        },
+        "silenceable": {
+          "type": "boolean",
+          "description": "Whether the app's speaker switch, when off, keeps it from playing."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The server's own number for the line."
+        }
+      }
+    },
+    "reload": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Load a page button's page again, or with no button, every page.",
+      "properties": {
+        "button": {
+          "$ref": "#/$defs/button_id"
+        }
+      }
+    },
+    "events_post": {
+      "type": "object",
+      "required": [
+        "events"
+      ],
+      "additionalProperties": false,
+      "description": "POST <channel>: the app's events, oldest first. The server answers 204.",
+      "properties": {
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/event"
+          }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "event"
+      ],
+      "properties": {
+        "event": {
+          "enum": [
+            "hello",
+            "state",
+            "result",
+            "pressed",
+            "bye"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "hello"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/hello"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "state"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/state"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "result"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/result"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "pressed"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/pressed"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "bye"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/bye"
+          }
+        }
+      ]
+    },
+    "hello": {
+      "type": "object",
+      "required": [
+        "event",
+        "app",
+        "does",
+        "screen",
+        "foreground"
+      ],
+      "additionalProperties": false,
+      "description": "The app's first event after it starts, and after the epoch changes.",
+      "properties": {
+        "event": {
+          "const": "hello"
+        },
+        "app": {
+          "$ref": "pairing.schema.json#/$defs/app"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "does": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/command/properties/cmd"
+          },
+          "description": "The commands this app does for this profile. A server never sends another."
+        },
+        "screen": {
+          "type": "object",
+          "required": [
+            "width",
+            "height"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "scale": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "foreground": {
+          "type": "boolean"
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "required": [
+        "event",
+        "button",
+        "url",
+        "overlay",
+        "view",
+        "foreground"
+      ],
+      "additionalProperties": false,
+      "description": "What the person sees now, at most once a second.",
+      "properties": {
+        "event": {
+          "const": "state"
+        },
+        "button": {
+          "$ref": "#/$defs/button_id"
+        },
+        "url": {
+          "$ref": "#/$defs/path"
+        },
+        "overlay": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "view": {
+          "enum": [
+            "image",
+            "pdf",
+            "text",
+            null
+          ]
+        },
+        "foreground": {
+          "type": "boolean"
+        },
+        "mic": {
+          "enum": [
+            "mute",
+            "ptt",
+            "open",
+            null
+          ]
+        },
+        "speaker": {
+          "enum": [
+            "on",
+            "off",
+            null
+          ]
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "event",
+        "id",
+        "ok"
+      ],
+      "description": "The answer to one command: what it gave, or why not, in words.",
+      "properties": {
+        "event": {
+          "const": "result"
+        },
+        "id": {
+          "$ref": "#/$defs/command/properties/id"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "additionalProperties": false,
+        "properties": {
+          "event": true,
+          "id": true,
+          "ok": true,
+          "data": {
+            "type": "object"
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "event": true,
+          "id": true,
+          "ok": true,
+          "error": {
+            "$ref": "#/$defs/words"
+          },
+          "fix": {
+            "$ref": "#/$defs/words"
+          }
+        }
+      }
+    },
+    "pressed": {
+      "type": "object",
+      "required": [
+        "event",
+        "button"
+      ],
+      "additionalProperties": false,
+      "description": "An action button was pressed, and confirmed when it asks.",
+      "properties": {
+        "event": {
+          "const": "pressed"
+        },
+        "button": {
+          "$ref": "#/$defs/button_id"
+        }
+      }
+    },
+    "bye": {
+      "type": "object",
+      "required": [
+        "event"
+      ],
+      "additionalProperties": false,
+      "description": "The app is closing, or forgetting this pairing.",
+      "properties": {
+        "event": {
+          "const": "bye"
+        }
+      }
+    },
+    "screenshot_data": {
+      "type": "object",
+      "required": [
+        "image",
+        "width",
+        "height",
+        "button",
+        "url"
+      ],
+      "additionalProperties": false,
+      "description": "A screenshot result's data.",
+      "properties": {
+        "image": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "contentMediaType": "image/jpeg"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "button": {
+          "$ref": "#/$defs/button_id"
+        },
+        "url": {
+          "$ref": "#/$defs/path"
+        },
+        "overlay": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "view": {
+          "enum": [
+            "image",
+            "pdf",
+            "text",
+            null
+          ]
+        }
+      }
+    },
+    "play_data": {
+      "type": "object",
+      "required": [
+        "result"
+      ],
+      "additionalProperties": false,
+      "description": "A play result's data: played, muted (not played, and why), or failed (why).",
+      "properties": {
+        "result": {
+          "enum": [
+            "played",
+            "muted",
+            "failed"
+          ]
+        },
+        "why": {
+          "$ref": "#/$defs/words"
+        }
+      },
+      "if": {
+        "properties": {
+          "result": {
+            "enum": [
+              "muted",
+              "failed"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "why"
+        ]
+      }
+    },
+    "capture_data": {
+      "type": "object",
+      "required": [
+        "photo"
+      ],
+      "additionalProperties": false,
+      "description": "A capture result's data: the upload path's own answer for the photo.",
+      "properties": {
+        "photo": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

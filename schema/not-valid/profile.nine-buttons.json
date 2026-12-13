@@ -1,0 +1,69 @@
+{
+  "viewer": 1,
+  "name": "X",
+  "buttons": [
+    {
+      "id": "b0",
+      "kind": "page",
+      "label": "B0",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b1",
+      "kind": "page",
+      "label": "B1",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b2",
+      "kind": "page",
+      "label": "B2",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b3",
+      "kind": "page",
+      "label": "B3",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b4",
+      "kind": "page",
+      "label": "B4",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b5",
+      "kind": "page",
+      "label": "B5",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b6",
+      "kind": "page",
+      "label": "B6",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b7",
+      "kind": "page",
+      "label": "B7",
+      "icon": "home",
+      "path": "/"
+    },
+    {
+      "id": "b8",
+      "kind": "page",
+      "label": "B8",
+      "icon": "home",
+      "path": "/"
+    }
+  ]
+}

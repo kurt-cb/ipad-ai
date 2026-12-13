@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "device": {
+    "id": "3f9a0c2b7d1e4a56",
+    "name": "Kitchen iPad",
+    "kind": "ipad",
+    "paired_at": "2026-12-13T18:02:11Z",
+    "last_seen": "2026-12-13T19:40:02Z"
+  }
+}

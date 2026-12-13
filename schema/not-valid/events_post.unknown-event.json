@@ -1,0 +1,8 @@
+{
+  "events": [
+    {
+      "event": "location",
+      "lat": 1
+    }
+  ]
+}

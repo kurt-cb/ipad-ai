@@ -1,0 +1,419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://viewer.invalid/contract/v1/profile.schema.json",
+  "title": "A server's profile for the viewer app, version 1",
+  "description": "What a server gives the app when it pairs, and again at each start: its name, the buttons on the app's bar, and the features the app turns on for it. Every path is on the paired server. A server sends exactly this; the app ignores what it doesn't know, so a later minor version can add to it.",
+  "type": "object",
+  "required": [
+    "viewer",
+    "name",
+    "buttons"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "viewer": {
+      "const": 1,
+      "description": "The profile's major version. An app that doesn't know it says so in words and keeps the pairing."
+    },
+    "min_app": {
+      "$ref": "#/$defs/version",
+      "description": "The oldest app version that can use this profile. An older app says the server needs a newer app."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "description": "What the app calls this server, in its list of pairings and its title."
+    },
+    "icon": {
+      "$ref": "#/$defs/icon",
+      "description": "The server's own icon in the list of pairings."
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bar": {
+          "$ref": "#/$defs/colour",
+          "description": "The bar's background."
+        },
+        "text": {
+          "$ref": "#/$defs/colour",
+          "description": "The bar's labels and icons."
+        },
+        "accent": {
+          "$ref": "#/$defs/colour",
+          "description": "The button shown, and the app's own controls."
+        }
+      }
+    },
+    "buttons": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/button"
+      },
+      "description": "The bar's buttons, in order. The app adds its own after them: the mic and speaker when their features are on, and its settings."
+    },
+    "features": {
+      "$ref": "#/$defs/features"
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^/(?![/\\\\])[!-\\[\\]-~]*$",
+      "description": "A path on the paired server, from its root: printable ASCII, no space or backslash, never another host (no scheme, no leading //). It may carry a query and a fragment."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})$",
+      "description": "An app version, major.minor.patch."
+    },
+    "colour": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "icon": {
+      "oneOf": [
+        {
+          "enum": [
+            "home",
+            "chart",
+            "plan",
+            "instruments",
+            "photos",
+            "camera",
+            "setup",
+            "help",
+            "robot",
+            "chat",
+            "document",
+            "list",
+            "map",
+            "person",
+            "info",
+            "power"
+          ],
+          "description": "One of the app's own icons."
+        },
+        {
+          "$ref": "#/$defs/path",
+          "description": "A square PNG on the server, at most 64 KB, fetched through the pinned key."
+        }
+      ]
+    },
+    "button_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,23}$"
+    },
+    "button": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "icon"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/button_id",
+          "description": "Unique in the profile. The channel names a button by it."
+        },
+        "kind": {
+          "enum": [
+            "page",
+            "talk",
+            "action"
+          ],
+          "description": "page shows a page of the server's; talk sends the mic to a robot or an agent while it's held; action tells the server it was pressed."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "icon": {
+          "$ref": "#/$defs/icon"
+        },
+        "path": {
+          "$ref": "#/$defs/path",
+          "description": "page: the page it shows first."
+        },
+        "keep": {
+          "enum": [
+            "alive",
+            "under"
+          ],
+          "default": "alive",
+          "description": "page: alive keeps the page loaded once it's been shown; under keeps it loaded from the start and running beneath every other page. At most one button is under."
+        },
+        "start": {
+          "type": "boolean",
+          "description": "page: shown when the app opens. At most one button starts; with none, the first page does."
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "talk: who hears it, by the server's own name for them (a robot's name, an agent's)."
+        },
+        "hold": {
+          "type": "boolean",
+          "default": true,
+          "description": "talk: true sends while it's held; false starts with a tap and ends with the next."
+        },
+        "confirm": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "action: a question the person answers yes to before the press is sent."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "page"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "target": false,
+              "hold": false,
+              "confirm": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "talk"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "target"
+            ],
+            "properties": {
+              "path": false,
+              "keep": false,
+              "start": false,
+              "confirm": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "action"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": false,
+              "keep": false,
+              "start": false,
+              "target": false,
+              "hold": false
+            }
+          }
+        }
+      ]
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Each feature is off unless it's named here.",
+      "properties": {
+        "channel": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "The agent channel: the app asks here for commands and posts its events.",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/path"
+            },
+            "wait_s": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 55,
+              "default": 25,
+              "description": "How long the server holds a poll that has no command for the app."
+            }
+          }
+        },
+        "device_cookie": {
+          "type": "object",
+          "required": [
+            "name",
+            "paths"
+          ],
+          "additionalProperties": false,
+          "description": "The pages that are given the device's token as a cookie. No other page sees it.",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]{1,40}$"
+            },
+            "paths": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/path"
+              }
+            }
+          }
+        },
+        "mic": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The app's mic button, which the pages hear through the bridge.",
+          "properties": {
+            "modes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "mute",
+                  "ptt",
+                  "open"
+                ]
+              }
+            },
+            "start": {
+              "enum": [
+                "mute",
+                "ptt",
+                "open"
+              ],
+              "description": "The mode at the first start. It's never changed by the server after that."
+            }
+          }
+        },
+        "talk": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "Where a talk button sends the mic, as parts of one turn.",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        },
+        "voice": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The app plays the channel's play commands, and has a speaker switch on its bar.",
+          "properties": {
+            "background": {
+              "type": "boolean",
+              "default": false,
+              "description": "Keep asking for lines to play while the screen is off, where the platform lets an app."
+            }
+          }
+        },
+        "capture": {
+          "type": "object",
+          "required": [
+            "upload"
+          ],
+          "additionalProperties": false,
+          "description": "The channel may ask the person for a photo, which the app sends here as the request's body.",
+          "properties": {
+            "upload": {
+              "$ref": "#/$defs/path"
+            },
+            "max_mb": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60,
+              "default": 50
+            }
+          }
+        },
+        "screenshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The pages and the channel may ask for what the app shows.",
+          "properties": {
+            "report_path": {
+              "$ref": "#/$defs/path",
+              "description": "A page the app grabs the screen for, just before it's shown."
+            }
+          }
+        },
+        "bridge": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The page bridge, which the app gives the server's pages.",
+          "properties": {
+            "alias": {
+              "type": "string",
+              "pattern": "^[A-Za-z_$][A-Za-z0-9_$]{0,39}$",
+              "description": "A second name the pages find the bridge under, for pages written before the app's own name."
+            }
+          }
+        },
+        "blocked_log": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "Where the app posts each address it refused, and why (blocked_post).",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        },
+        "finder": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "How the app finds the server again when its address changes, besides Bonjour.",
+          "properties": {
+            "addresses": {
+              "$ref": "#/$defs/path",
+              "description": "The server's own addresses, which the app keeps."
+            }
+          }
+        },
+        "update": {
+          "type": "object",
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "The app release this server carries (update_answer), on platforms that install an app from a server.",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        }
+      }
+    }
+  }
+}

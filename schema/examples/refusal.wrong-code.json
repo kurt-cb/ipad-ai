@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "That isn't the code the server shows. After 5 wrong codes the code ends: 3 tries left.",
+  "fix": "Type the 6-digit code the server shows beside its name."
+}
