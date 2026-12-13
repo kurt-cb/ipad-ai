@@ -1,0 +1,824 @@
+"""Example Server: a small server that the app pairs with and makes its own.
+
+It serves, over TLS with a key of its own:
+- pairing under /.well-known/viewer/, with a 6-digit code shown on its own screen (here, its
+  terminal);
+- a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
+- the pages those buttons show, and their icons;
+- the agent channel, a long poll, by which an agent shows a page or says a line on the device;
+- the talk path, which hears a turn of the person's voice; the agent answers it aloud.
+
+Run it, and type commands for the paired app on its terminal:
+
+    python3 server.py [--name NAME] [--listen ADDRESS] [--port N] [--state DIR]
+                      [--voice auto|chime|piper|cloud] [--ears auto|none|vosk|cloud]
+                      [--piper-voice FILE] [--vosk-model DIR]
+
+By default its voice is Piper when that's installed and a voice is given (--piper-voice, or
+EXAMPLE_PIPER_VOICE), and its ears are Vosk when that's installed and a model is given
+(--vosk-model, or EXAMPLE_VOSK_MODEL); otherwise the stand-ins.
+`--voice cloud` and `--ears cloud` read an API key from EXAMPLE_GOOGLE_API_KEY.
+
+References: docs/DESIGN.md
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import hmac
+import http.server
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+import selfsigned
+import speech
+
+HERE = Path(__file__).resolve().parent
+WELL_KNOWN = "/.well-known/viewer"
+CHANNEL = "/viewer/channel"
+TALK = "/viewer/talk"
+VOICE = "/viewer/voice/"
+CODE_LIFE_S = 300
+MAX_WRONG = 5
+HOLD_S = 30
+CONNECTED_S = 10
+HANDSHAKE_S = 10
+MAX_JSON = 1 << 20
+MAX_PART = 64 * 1024
+MAX_COMMANDS = 20
+MAX_TURN_BYTES = 60 * 16000 * 2
+TURN_IDLE_S = 30
+MAX_OPEN_TURNS = 4
+BODY_READ_S = 10
+MAX_SOUNDS = 200
+MAX_RESULTS = 200
+PAGES = {"/": "index.html", "/pictures": "pictures.html", "/about": "about.html"}
+ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
+TURN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+EPOCH_AFTER = re.compile(r"^[0-9]{1,18}$")
+UNPAIRED = "This device isn't paired with the server, or its pairing was removed."
+UNPAIRED_FIX = "Pair it again: type the server's name and the code it shows."
+HELP = ("Commands: code | devices | show <device> <button> [path] | say <device> <text> | "
+        "remove <device> | quit")
+
+log = logging.getLogger("example")
+
+
+class Refusal(Exception):
+    """A request refused, in words."""
+
+    def __init__(self, status: int, error: str, fix: str = ""):
+        super().__init__(error)
+        self.status, self.error, self.fix = status, error, fix
+
+    def body(self) -> dict:
+        out = {"ok": False, "error": self.error}
+        if self.fix:
+            out["fix"] = self.fix
+        return out
+
+
+def make_profile(wait_s: int) -> dict:
+    """Example Server's profile: three pages, a talk button, the channel and the voice."""
+    return {
+        "viewer": 1,
+        "min_app": "0.1.0",
+        "name": "Example Server",
+        "icon": "/icons/go-home.png",
+        "theme": {"bar": "#241F31", "text": "#F6F5F4", "accent": "#62A0EA"},
+        "buttons": [
+            {"id": "home", "kind": "page", "label": "Home", "icon": "/icons/go-home.png", "path": "/",
+             "start": True},
+            {"id": "pictures", "kind": "page", "label": "Pictures", "icon": "/icons/image.png",
+             "path": "/pictures"},
+            {"id": "about", "kind": "page", "label": "About", "icon": "/icons/info-outline.png",
+             "path": "/about"},
+            {"id": "assistant", "kind": "talk", "label": "Assistant", "icon": "/icons/chat-bubble.png",
+             "target": "assistant"},
+        ],
+        "features": {
+            "channel": {"path": CHANNEL, "wait_s": wait_s},
+            "talk": {"path": TALK},
+            "voice": {},
+        },
+    }
+
+
+def _utc() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class Devices:
+    """The paired devices, kept in the state folder by their token's hash, never the token."""
+
+    def __init__(self, folder: Path):
+        self._file = folder / "devices.json"
+        self._lock = threading.Lock()
+        self._by_hash: dict[str, dict] = {}
+        if self._file.exists():
+            self._by_hash = json.loads(self._file.read_text())
+
+    def _save(self) -> None:
+        tmp = self._file.with_suffix(".tmp")
+        tmp.touch(mode=0o600)
+        tmp.write_text(json.dumps(self._by_hash, indent=1))
+        tmp.replace(self._file)
+
+    def add(self, name: str, kind: str) -> tuple[dict, str]:
+        token = secrets.token_urlsafe(32)
+        now = _utc()
+        device = {"id": secrets.token_hex(8), "name": name, "kind": kind, "paired_at": now, "last_seen": now}
+        with self._lock:
+            self._by_hash[_hash(token)] = device
+            self._save()
+        return dict(device), token
+
+    def who(self, token: str) -> dict | None:
+        with self._lock:
+            device = self._by_hash.get(_hash(token))
+            if device is None:
+                return None
+            device["last_seen"] = _utc()
+            return dict(device)
+
+    def listed(self) -> list[dict]:
+        with self._lock:
+            return [dict(d) for d in self._by_hash.values()]
+
+    def remove(self, device_id: str) -> bool:
+        with self._lock:
+            for h, d in list(self._by_hash.items()):
+                if d["id"] == device_id:
+                    del self._by_hash[h]
+                    self._save()
+                    return True
+        return False
+
+
+class Code:
+    """The pairing code on the server's screen: good once, for 5 minutes, and ended by 5 wrong tries."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._code: str | None = None
+        self._until = 0.0
+        self._wrong = 0
+
+    def new(self) -> str:
+        with self._lock:
+            self._code = f"{secrets.randbelow(10 ** 6):06d}"
+            self._until = time.monotonic() + CODE_LIFE_S
+            self._wrong = 0
+            return self._code
+
+    def redeem(self, typed: object) -> None:
+        if not isinstance(typed, str) or not re.fullmatch(r"[0-9 -]{6,20}", typed.strip()):
+            raise Refusal(400, "Send the code the server shows, as {\"code\": \"482913\"}.")
+        digits = re.sub(r"[ -]", "", typed.strip())
+        with self._lock:
+            if self._code is None or time.monotonic() > self._until:
+                self._code = None
+                raise Refusal(410, "There's no pairing code on the server just now: it was used, or it ended.",
+                              "Make a new code on the server's screen, and type that.")
+            if hmac.compare_digest(digits, self._code):
+                self._code = None
+                return
+            self._wrong += 1
+            left = MAX_WRONG - self._wrong
+            if left <= 0:
+                self._code = None
+                raise Refusal(410, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes "
+                                   f"the code ends, and it has.", "Make a new code on the server's screen.")
+            raise Refusal(403, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes the "
+                               f"code ends: {left} {'try' if left == 1 else 'tries'} left.",
+                          "Type the 6-digit code the server shows beside its name.")
+
+
+class Channel:
+    """One device's agent channel: its waiting commands, its results and what it last said.
+
+    A queued command is `[command, queued at, taken by a poll]`. It stays until a poll's `after`
+    passes it or its result comes. Only a command no poll has taken is dropped after HOLD_S.
+    """
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.queue: list[list] = []
+        self.awaited: set[str] = set()
+        self.results: dict[str, dict] = {}
+        self.generation = 0
+        self.waiting = False
+        self.last_answer = 0.0
+        self.does: set[str] | None = None
+        self.state: dict | None = None
+        self.removed = False
+
+
+class ExampleServer:
+    """The server: start() it, show() a page or say() a line on a paired device, stop() it."""
+
+    def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
+                 state: Path | None = None, voice=None, ears=None, wait_s: int = 25):
+        self.name = name
+        self.listen = listen
+        self.wanted_port = port
+        self.state_dir = Path(state) if state else HERE / ".state"
+        self.voice = voice or speech.ChimeVoice()
+        self.ears = ears or speech.DeafEars()
+        self.wait_s = wait_s
+        self.profile = make_profile(wait_s)
+        self.epoch = secrets.token_hex(4)
+        self.code = Code()
+        self.devices: Devices | None = None
+        self.pin = ""
+        self.port = 0
+        self.requests = 0
+        self.max_turn_bytes = MAX_TURN_BYTES
+        self.turn_idle_s = TURN_IDLE_S
+        self.max_open_turns = MAX_OPEN_TURNS
+        self.body_read_s = BODY_READ_S
+        self.on_heard = self.answer_aloud
+        self.on_pressed = lambda device, button: log.info("%s pressed %s", device["name"], button)
+        self._channels: dict[str, Channel] = {}
+        self._sounds: dict[tuple[str, int], tuple[bytes, str]] = {}
+        self._lines = 0
+        self._turns: dict[tuple[str, str], dict] = {}
+        self._lock = threading.Lock()
+        self._stopping = False
+        self._httpd: _Server | None = None
+
+    # -- life --------------------------------------------------------------------------------------
+
+    def start(self) -> "ExampleServer":
+        key_file, cert_file, self.pin = selfsigned.key_and_certificate(self.state_dir, self.name)
+        self.devices = Devices(self.state_dir)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert_file, key_file)
+        self._httpd = _Server((self.listen, self.wanted_port), _Handler)
+        self._httpd.example = self
+        self._httpd.socket = context.wrap_socket(self._httpd.socket, server_side=True,
+                                                 do_handshake_on_connect=False)
+        self.port = self._httpd.server_address[1]
+        threading.Thread(target=self._httpd.serve_forever, name="example-server", daemon=True).start()
+        log.info("Example Server on port %d, its key %s", self.port, self.pin)
+        return self
+
+    def stop(self) -> None:
+        self._stopping = True
+        for ch in list(self._channels.values()):
+            with ch.cond:
+                ch.cond.notify_all()
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+
+    def typed_name(self) -> str:
+        """What a person types into the app: the server's name, with its port unless it's 443."""
+        return self.name if self.port == 443 else f"{self.name}:{self.port}"
+
+    def new_code(self) -> str:
+        """A new pairing code, as the server's screen shows it."""
+        code = self.code.new()
+        log.info("In the app, type: %s, then %s", self.typed_name(), code)
+        return code
+
+    def remove(self, device_id: str) -> bool:
+        """Remove a paired device: its token is refused from now on, and its channel goes."""
+        if not self.devices.remove(device_id):
+            return False
+        with self._lock:
+            ch = self._channels.pop(device_id, None)
+            self._turns = {k: v for k, v in self._turns.items() if k[0] != device_id}
+            self._sounds = {k: v for k, v in self._sounds.items() if k[0] != device_id}
+        if ch is not None:
+            with ch.cond:
+                ch.removed = True
+                ch.cond.notify_all()
+        log.info("removed device %s", device_id)
+        return True
+
+    # -- what an agent does --------------------------------------------------------------------------
+
+    def channel(self, device_id: str) -> Channel:
+        with self._lock:
+            return self._channels.setdefault(device_id, Channel())
+
+    def connected(self, device_id: str) -> bool:
+        ch = self.channel(device_id)
+        return ch.waiting or time.monotonic() - ch.last_answer < CONNECTED_S
+
+    def state_of(self, device_id: str) -> dict | None:
+        return self.channel(device_id).state
+
+    def _queue(self, ch: Channel, cmd: str, args: dict) -> str:
+        """Queue a command on a channel whose lock is held; its id."""
+        ch.seq += 1
+        cid = f"c{ch.seq}"
+        ch.queue.append([{"seq": ch.seq, "id": cid, "cmd": cmd, "args": args}, time.monotonic(), False])
+        ch.awaited.add(cid)
+        ch.cond.notify_all()
+        return cid
+
+    def command(self, device_id: str, cmd: str, args: dict, wait_s: float = 15) -> dict:
+        """Give a device a command, and wait for its result."""
+        if device_id not in {d["id"] for d in self.devices.listed()}:
+            return {"event": "result", "id": "", "ok": False,
+                    "error": f"There's no paired device {device_id[:32]} on this server."}
+        ch = self.channel(device_id)
+        with ch.cond:
+            if ch.does is not None and cmd not in ch.does:
+                return {"event": "result", "id": "", "ok": False,
+                        "error": f"This device's app doesn't do {cmd}."}
+            cid = self._queue(ch, cmd, args)
+            deadline = time.monotonic() + wait_s
+            while cid not in ch.results:
+                self._drop_old(ch)
+                left = deadline - time.monotonic()
+                if ch.removed:
+                    ch.awaited.discard(cid)
+                    return {"event": "result", "id": cid, "ok": False, "error": "The device was removed."}
+                if left <= 0 or self._stopping:
+                    ch.awaited.discard(cid)
+                    return {"event": "result", "id": cid, "ok": False,
+                            "error": "The device hasn't answered yet.",
+                            "fix": "Its answer may still come, if it's asking for commands."}
+                ch.cond.wait(min(left, 1.0))
+            ch.awaited.discard(cid)
+            return ch.results.pop(cid)
+
+    def show(self, device_id: str, button: str, path: str | None = None, wait_s: float = 15) -> dict:
+        args = {"button": button} if path is None else {"button": button, "path": path}
+        return self.command(device_id, "show", args, wait_s)
+
+    def say(self, device_id: str, text: str, urgency: str = "note", alarm: bool = False,
+            wait_s: float = 30) -> dict:
+        """Make the line with the server's voice, and have the device play it."""
+        sound, content_type = self.voice.speak(text)
+        with self._lock:
+            self._lines += 1
+            line = self._lines
+            self._sounds[(device_id, line)] = (sound, content_type)
+            while len(self._sounds) > MAX_SOUNDS:
+                del self._sounds[next(iter(self._sounds))]
+        ext = "mp3" if content_type == "audio/mpeg" else "wav"
+        args = {"audio": f"{VOICE}{line}.{ext}", "text": text, "urgency": urgency, "alarm": alarm,
+                "silenceable": not alarm, "line": line}
+        return self.command(device_id, "play", args, wait_s)
+
+    def answer_aloud(self, device: dict, target: str, heard: str | None, seconds: float) -> None:
+        """The example's agent: it answers each talk turn aloud, on the device that spoke."""
+        if heard:
+            reply = f"You said: {heard}"
+        else:
+            reply = (f"I heard {seconds:.1f} seconds of sound, but this server has no speech "
+                     f"recogniser set up.")
+
+        def reply_aloud() -> None:
+            try:
+                self.say(device["id"], reply)
+            except Exception as e:  # noqa: BLE001 - the terminal says why, and the server goes on
+                log.warning("The reply to %s couldn't be said: %s", device["name"], _words(e))
+
+        threading.Thread(target=reply_aloud, daemon=True).start()
+
+    # -- the channel's side ------------------------------------------------------------------------
+
+    def _drop_old(self, ch: Channel) -> None:
+        now = time.monotonic()
+        for entry in list(ch.queue):
+            command, queued, taken = entry
+            if not taken and now - queued > HOLD_S:
+                ch.queue.remove(entry)
+                if command["id"] in ch.awaited:
+                    ch.results[command["id"]] = {"event": "result", "id": command["id"], "ok": False,
+                                                 "error": "The device didn't take it: it wasn't asking "
+                                                          "for commands."}
+
+    def poll(self, device_id: str, after: int | None, epoch: str | None) -> dict:
+        ch = self.channel(device_id)
+        with ch.cond:
+            ch.generation += 1
+            mine = ch.generation
+            ch.cond.notify_all()
+            ch.waiting = True
+            if after is not None and epoch == self.epoch:
+                # The app has these: a command stays until a poll's `after` reaches it, so an answer
+                # lost on the way is given again.
+                ch.queue = [e for e in ch.queue if e[0]["seq"] > after]
+            deadline = time.monotonic() + self.wait_s
+            fresh: list[dict] = []
+            while not self._stopping and not ch.removed and ch.generation == mine:
+                self._drop_old(ch)
+                fresh = [e[0] for e in ch.queue][:MAX_COMMANDS]
+                left = deadline - time.monotonic()
+                if fresh or left <= 0:
+                    break
+                ch.cond.wait(left)
+            if ch.generation != mine or ch.removed:
+                # A newer poll took over: this answer gives nothing and moves nothing on.
+                return {"ok": True, "epoch": self.epoch,
+                        "seq": after if after is not None and epoch == self.epoch else 0, "commands": []}
+            ch.waiting = False
+            for entry in ch.queue:
+                if entry[0] in fresh:
+                    entry[2] = True
+            ch.last_answer = time.monotonic()
+            return {"ok": True, "epoch": self.epoch, "seq": fresh[-1]["seq"] if fresh else ch.seq,
+                    "commands": fresh}
+
+    def take_events(self, device: dict, events: object) -> None:
+        if not isinstance(events, list) or not 1 <= len(events) <= 50:
+            raise Refusal(400, "Send 1 to 50 events, as {\"events\": [...]}.")
+        for event in events:
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                raise Refusal(400, "Each event is an object naming its kind, as {\"event\": \"state\", ...}.")
+            does = event.get("does")
+            if event["event"] == "hello" and not (isinstance(does, list) and all(isinstance(c, str) for c in does)):
+                raise Refusal(400, "Say what the app does as a list of command names, as \"does\": [\"show\"].")
+        ch = self.channel(device["id"])
+        with ch.cond:
+            for event in events:
+                kind = event["event"]
+                if kind == "hello":
+                    ch.does = set(event["does"])
+                elif kind == "state":
+                    ch.state = event
+                elif kind == "result" and isinstance(event.get("id"), str):
+                    if event["id"] in ch.awaited:
+                        ch.results[event["id"]] = event
+                        while len(ch.results) > MAX_RESULTS:
+                            del ch.results[next(iter(ch.results))]
+                    ch.queue = [e for e in ch.queue if e[0]["id"] != event["id"]]
+                elif kind == "pressed":
+                    self.on_pressed(device, event.get("button"))
+                elif kind == "bye":
+                    ch.state = None
+            ch.cond.notify_all()
+
+    # -- the talk path -------------------------------------------------------------------------------
+
+    def talk(self, device: dict, query: dict, body: bytes) -> dict:
+        turn, target = query.get("turn", ""), query.get("target", "")
+        if not TURN.match(turn):
+            raise Refusal(400, "Name the turn, as ?turn=<a uuid>.")
+        targets = {b["target"] for b in self.profile["buttons"] if b["kind"] == "talk"}
+        if target not in targets:
+            raise Refusal(404, f"No one here answers to {target[:32]!r}.",
+                          f"Talk to one of: {', '.join(sorted(targets))}.")
+        try:
+            part = int(query.get("part", ""))
+        except ValueError:
+            raise Refusal(400, "Number the turn's parts from 0, as ?part=0.") from None
+        if len(body) % 2:
+            raise Refusal(400, "A part is whole 16-bit samples: an even number of bytes.")
+        key = (device["id"], turn)
+        now = time.monotonic()
+        with self._lock:
+            self._turns = {k: v for k, v in self._turns.items() if now - v["last"] <= self.turn_idle_s}
+            if key not in self._turns:
+                open_turns = sum(1 for k in self._turns if k[0] == device["id"])
+                if open_turns >= self.max_open_turns:
+                    raise Refusal(429, f"This device has {open_turns} talk turns open already, and "
+                                       f"{self.max_open_turns} is the most.",
+                                  f"End a turn before starting another, or wait {self.turn_idle_s} "
+                                  f"seconds for an unfinished one to be dropped.")
+            held = self._turns.get(key, {"next": 0, "pcm": bytearray(), "last": now})
+            if part != held["next"]:
+                self._turns.pop(key, None)
+                raise Refusal(409, f"Part {part} came where part {held['next']} was due, so the turn "
+                                   f"was ended.", "Start the turn again.")
+            if len(held["pcm"]) + len(body) > self.max_turn_bytes:
+                self._turns.pop(key, None)
+                seconds = self.max_turn_bytes // (2 * speech.RATE)
+                raise Refusal(413, f"A turn is at most {seconds} seconds, so this one was ended.",
+                              "Say it in shorter turns.")
+            held["pcm"] += body
+            held["next"] += 1
+            held["last"] = now
+            self._turns[key] = held
+            if query.get("end") != "1":
+                return {"ok": True}
+            del self._turns[key]
+        pcm = bytes(held["pcm"])
+        try:
+            heard = self.ears.hear(pcm, speech.RATE)
+        except Exception as e:  # noqa: BLE001 - an engine's failure is said, never a dropped answer
+            log.warning("The ears (%s) failed: %s", self.ears.name, _words(e))
+            raise Refusal(502, f"The server's speech recogniser failed: {_words(e)}",
+                          "Try the turn again; the server's terminal says more.") from None
+        self.on_heard(device, target, heard, len(pcm) / 2 / speech.RATE)
+        return {"ok": True, "heard": heard}
+
+    def sound(self, device_id: str, line: int) -> tuple[bytes, str] | None:
+        with self._lock:
+            return self._sounds.get((device_id, line))
+
+
+def _words(e: BaseException) -> str:
+    """An error, in a line: its own words, or its kind when it has none."""
+    said = str(e).strip().splitlines()[0] if str(e).strip() else ""
+    return said[:300] or type(e).__name__
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    example: ExampleServer
+
+    def __init__(self, address: tuple[str, int], handler):
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
+    def server_bind(self) -> None:
+        if self.address_family == socket.AF_INET6:
+            with contextlib.suppress(OSError):
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+    def handle_error(self, request, client_address) -> None:
+        log.debug("a connection from %s ended badly", client_address[0], exc_info=True)
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ExampleServer/1"
+    server: _Server
+
+    def setup(self) -> None:
+        self.request.settimeout(HANDSHAKE_S)
+        self.request.do_handshake()
+        self.request.settimeout(self.server.example.wait_s + 60)
+        super().setup()
+
+    def log_message(self, fmt: str, *args) -> None:
+        log.debug("%s %s", self.address_string(), fmt % args)
+
+    # -- answers ---------------------------------------------------------------------------------------
+
+    def _send(self, status: int, body: bytes, content_type: str, headers: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, doc: dict, headers: dict | None = None) -> None:
+        self._send(status, json.dumps(doc).encode(), "application/json", headers)
+
+    def _refuse(self, r: Refusal) -> None:
+        headers = {"WWW-Authenticate": 'Bearer realm="Example Server"'} if r.status == 401 else None
+        self._json(r.status, r.body(), headers)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """The HTTP layer's own refusals (a bad request line, an unknown method), as words in JSON."""
+        method = getattr(self, "command", None) or "that"
+        words = {400: "The request couldn't be read.", 414: "The request's address is too long.",
+                 431: "The request's headers are too long.",
+                 501: f"This server doesn't take {method} requests."}.get(code, message or "The request was refused.")
+        self.close_connection = True
+        self._json(code, {"ok": False, "error": words, "fix": "Send a GET or a POST, as the design says."}
+                   if code == 501 else {"ok": False, "error": words})
+
+    def _body(self, most: int) -> bytes:
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            raise Refusal(411, "Say the body's length, as Content-Length.") from None
+        if n < 0 or n > most:
+            raise Refusal(413, f"The body is over {most} bytes.")
+        body = self._read_within(n)
+        if body is None:
+            self.close_connection = True
+            wait = self.server.example.body_read_s
+            raise Refusal(408, f"The body didn't come: {n} bytes were declared, and they didn't "
+                               f"arrive within {wait} seconds.", "Send the body that's declared.")
+        self._body_read = True
+        return body
+
+    def _read_within(self, n: int) -> bytes | None:
+        """n bytes of the body, or None when they don't all come within the body's time."""
+        ex = self.server.example
+        self.request.settimeout(ex.body_read_s)
+        try:
+            body = self.rfile.read(n)
+        except OSError:
+            return None
+        finally:
+            self.request.settimeout(ex.wait_s + 60)
+        return body if len(body) == n else None
+
+    def _json_body(self) -> object:
+        try:
+            return json.loads(self._body(MAX_JSON) or b"null")
+        except ValueError:
+            raise Refusal(400, "The body isn't JSON.") from None
+
+    def _device(self) -> dict:
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        device = self.server.example.devices.who(token) if token else None
+        if device is None:
+            raise Refusal(401, UNPAIRED, UNPAIRED_FIX)
+        return device
+
+    # -- routes ------------------------------------------------------------------------------------------
+
+    def _route(self) -> None:
+        ex = self.server.example
+        with ex._lock:
+            ex.requests += 1
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        query = dict(urllib.parse.parse_qsl(url.query))
+        get = self.command in ("GET", "HEAD")
+        if get and path in PAGES:
+            return self._send(200, (HERE / "pages" / PAGES[path]).read_bytes(), "text/html; charset=utf-8")
+        if get and path.startswith("/icons/"):
+            return self._icon(path[len("/icons/"):])
+        if self.command == "POST" and path == f"{WELL_KNOWN}/pair":
+            return self._pair()
+        if get and path == f"{WELL_KNOWN}/me":
+            return self._json(200, {"ok": True, "device": self._device()})
+        if get and path == f"{WELL_KNOWN}/profile":
+            self._device()
+            return self._json(200, {"ok": True, "profile": ex.profile})
+        if self.command == "GET" and path == CHANNEL:
+            device = self._device()
+            after = query.get("after")
+            if after is not None and not EPOCH_AFTER.match(after):
+                raise Refusal(400, "Ask after a command's number, as ?after=41.")
+            return self._json(200, ex.poll(device["id"], int(after) if after else None, query.get("epoch")))
+        if self.command == "POST" and path == CHANNEL:
+            device = self._device()
+            doc = self._json_body()
+            ex.take_events(device, doc.get("events") if isinstance(doc, dict) else None)
+            return self._send(204, b"", "text/plain")
+        if self.command == "POST" and path == TALK:
+            device = self._device()
+            return self._json(200, ex.talk(device, query, self._body(MAX_PART)))
+        if get and path.startswith(VOICE):
+            device = self._device()
+            return self._voice(device, path[len(VOICE):])
+        if path == CHANNEL:
+            raise Refusal(405, "The channel is asked with GET, and told with POST.")
+        raise Refusal(404, f"There's nothing at {path[:200]} on this server.")
+
+    def _icon(self, name: str) -> None:
+        suffix = Path(name).suffix
+        folder = HERE / "icons" / ("png" if suffix == ".png" else "svg")
+        if "/" in name or suffix not in ICON_TYPES or not (folder / name).is_file():
+            raise Refusal(404, f"There's no icon {name[:64]} on this server.")
+        self._send(200, (folder / name).read_bytes(), ICON_TYPES[suffix])
+
+    def _voice(self, device: dict, name: str) -> None:
+        m = re.fullmatch(r"([0-9]{1,9})\.(wav|mp3)", name)
+        found = self.server.example.sound(device["id"], int(m.group(1))) if m else None
+        if found is None:
+            raise Refusal(404, "There's no such line for this device.")
+        self._send(200, found[0], found[1])
+
+    def _pair(self) -> None:
+        ex = self.server.example
+        doc = self._json_body()
+        if not isinstance(doc, dict):
+            raise Refusal(400, "Send the code the server shows, as {\"code\": \"482913\"}.")
+        ex.code.redeem(doc.get("code"))
+        name = doc.get("name") if isinstance(doc.get("name"), str) and doc["name"].strip() else "A device"
+        kind = doc.get("kind") if isinstance(doc.get("kind"), str) and re.fullmatch(
+            r"[a-z][a-z0-9-]{0,15}", doc["kind"]) else "device"
+        device, token = ex.devices.add(name.strip()[:64], kind)
+        log.info("paired %s (%s) as device %s", device["name"], device["kind"], device["id"])
+        self._json(201, {"ok": True, "device": device, "token": token, "profile": ex.profile})
+
+    def _finish_unread_body(self) -> None:
+        """A refused request's unread body is read and dropped, so it never reads as the next request.
+        One too big to drop, or of no stated length, ends the connection instead."""
+        if self._body_read:
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            n = -1
+        if self.headers.get("Transfer-Encoding") or n < 0 or n > MAX_JSON:
+            self.close_connection = True
+        elif n:
+            if self._read_within(n) is None:
+                self.close_connection = True
+            self._body_read = True
+
+    def _handle(self) -> None:
+        self._body_read = False
+        try:
+            self._route()
+        except Refusal as r:
+            self._finish_unread_body()
+            self._refuse(r)
+        except Exception as e:  # noqa: BLE001 - every request gets an answer in words
+            log.warning("%s %s failed: %s", self.command, urllib.parse.urlsplit(self.path).path[:200], _words(e))
+            self._finish_unread_body()
+            self._json(500, {"ok": False, "error": f"The server failed while answering: {type(e).__name__}.",
+                             "fix": "Try again; the server's terminal says more."})
+
+    do_GET = do_HEAD = do_POST = _handle
+
+
+def _voice_and_ears(voice: str, ears: str, piper_voice: str, vosk_model: str):
+    """The voice and ears asked for; with auto, the no-account engines that are installed, else the stand-ins."""
+    key = os.environ.get("EXAMPLE_GOOGLE_API_KEY", "")
+    if "cloud" in (voice, ears) and not key:
+        sys.exit("--voice cloud and --ears cloud need a Google Cloud API key in EXAMPLE_GOOGLE_API_KEY.")
+    if voice == "auto":
+        voice = "piper" if speech.PiperVoice.installed() and piper_voice else "chime"
+    if ears == "auto":
+        ears = "vosk" if speech.VoskEars.installed() and vosk_model else "none"
+    if voice == "piper" and not (speech.PiperVoice.installed() and piper_voice):
+        sys.exit("--voice piper needs Piper installed, and a voice: --piper-voice FILE.")
+    if ears == "vosk" and not (speech.VoskEars.installed() and vosk_model):
+        sys.exit("--ears vosk needs the vosk package installed, and a model: --vosk-model DIR.")
+    voices = {"chime": speech.ChimeVoice, "piper": lambda: speech.PiperVoice(piper_voice),
+              "cloud": lambda: speech.CloudVoice(key)}
+    all_ears = {"none": speech.DeafEars, "vosk": lambda: speech.VoskEars(vosk_model),
+                "cloud": lambda: speech.CloudEars(key)}
+    return voices[voice](), all_ears[ears]()
+
+
+def run_terminal(server: ExampleServer, lines) -> None:
+    """The server's terminal: each line a command. A command that fails is said, and the server goes on."""
+    for line in lines:
+        words = line.split()
+        if not words:
+            continue
+        try:
+            if words[0] == "code":
+                server.new_code()
+            elif words[0] == "devices":
+                for d in server.devices.listed():
+                    log.info("%s %s (%s)%s", d["id"], d["name"], d["kind"],
+                             ", connected" if server.connected(d["id"]) else "")
+            elif words[0] == "show" and len(words) >= 3:
+                log.info("%s", server.show(words[1], words[2], words[3] if len(words) > 3 else None))
+            elif words[0] == "say" and len(words) >= 3:
+                log.info("%s", server.say(words[1], " ".join(words[2:])))
+            elif words[0] == "remove" and len(words) == 2:
+                if not server.remove(words[1]):
+                    log.info("There's no paired device %s.", words[1][:32])
+            elif words[0] == "quit":
+                return
+            else:
+                log.info(HELP)
+        except Exception as e:  # noqa: BLE001 - the terminal says why, and the server goes on
+            log.warning("%s didn't work: %s", words[0], _words(e))
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Example Server, for the app to pair with.")
+    p.add_argument("--name", default="localhost", help="the name a person types into the app")
+    p.add_argument("--listen", default="127.0.0.1", help="the address to listen on (:: for every address)")
+    p.add_argument("--port", type=int, default=8443)
+    p.add_argument("--state", type=Path, default=HERE / ".state", help="where its key and devices are kept")
+    p.add_argument("--voice", choices=["auto", "chime", "piper", "cloud"], default="auto")
+    p.add_argument("--ears", choices=["auto", "none", "vosk", "cloud"], default="auto")
+    p.add_argument("--piper-voice", default=os.environ.get("EXAMPLE_PIPER_VOICE", ""),
+                   help="a Piper voice's .onnx file (default: EXAMPLE_PIPER_VOICE)")
+    p.add_argument("--vosk-model", default=os.environ.get("EXAMPLE_VOSK_MODEL", ""),
+                   help="a Vosk model's folder (default: EXAMPLE_VOSK_MODEL)")
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    voice, ears = _voice_and_ears(args.voice, args.ears, args.piper_voice, args.vosk_model)
+    server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears).start()
+    log.info("Its voice: %s. Its ears: %s.", voice.name, ears.name)
+    server.new_code()
+    log.info(HELP)
+    try:
+        run_terminal(server, sys.stdin)
+    except KeyboardInterrupt:
+        pass
+    server.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

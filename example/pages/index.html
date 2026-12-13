@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Example Server - Example Server</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 40rem; color: #241f31; }
+  h1 { display: flex; align-items: center; gap: .6rem; font-size: 1.6rem; }
+  h1 img { width: 2rem; height: 2rem; }
+  .icons { display: flex; gap: 1.5rem; flex-wrap: wrap; }
+  .icons figure { margin: 0; text-align: center; }
+  .icons img { width: 4rem; height: 4rem; }
+  #in-app { color: #26a269; }
+</style>
+</head>
+<body>
+<h1><img src="/icons/go-home.svg" alt="">Example Server</h1>
+<p>This is Example Server's home page. The app shows it when its Home button is pressed.</p>
+<p>Press Pictures or About to see the other pages, or hold Assistant and talk: the server answers aloud.</p>
+<p id="in-app"></p>
+<script>
+  // The app gives the server's pages its bridge as window.Viewer; a browser doesn't.
+  document.getElementById('in-app').textContent = window.Viewer
+    ? 'Shown in the app (bridge version ' + window.Viewer.bridge + ').'
+    : 'Shown in a browser, not in the app.';
+</script>
+</body>
+</html>

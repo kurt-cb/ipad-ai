@@ -1,0 +1,887 @@
+"""Example Server, driven by a scripted app: the key, pairing, the profile with its pages and icons,
+the agent channel showing a page and playing a line, and a talk turn answered aloud.
+
+Run from the repository's root, with no network and nothing to install:
+
+    python3 -m unittest discover -s example -v
+
+Google Cloud's requests are checked against a fake on this machine. With Piper installed and
+EXAMPLE_PIPER_VOICE naming a voice, and the vosk package installed and EXAMPLE_VOSK_MODEL naming a
+model's folder, the no-account voice and ears are tried too. EXAMPLE_GOOGLE_API_KEY=<key> also makes the real Google Cloud calls.
+
+References: docs/DESIGN.md
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import http.server
+import io
+import json
+import math
+import os
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import client  # noqa: E402
+import selfsigned  # noqa: E402
+import server  # noqa: E402
+import speech  # noqa: E402
+
+HOST = "127.0.0.1"
+SCHEMA = HERE.parent / "schema"
+
+
+def tone(seconds: float, hz: float = 440) -> bytes:
+    """16 kHz, 16-bit mono samples of a tone: a stand-in for a person talking."""
+    n = int(speech.RATE * seconds)
+    return b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * hz * i / speech.RATE))) for i in range(n))
+
+
+def in_background(fn, *args, **kwargs) -> dict:
+    """Run fn in a thread; the dict gets its answer as "result" once it returns."""
+    out: dict = {}
+
+    def run():
+        out["result"] = fn(*args, **kwargs)
+
+    out["thread"] = threading.Thread(target=run, daemon=True)
+    out["thread"].start()
+    return out
+
+
+def poll_until(app: client.App, cmd: str, seconds: float = 10) -> list[dict]:
+    """Poll until a command of this kind comes, and do every command given."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        commands = app.poll()
+        app.obey(commands)
+        if any(c["cmd"] == cmd for c in commands):
+            return commands
+    raise AssertionError(f"no {cmd} command came in {seconds} s")
+
+
+class ExampleServerTest(unittest.TestCase):
+    """One server for the class, and a newly paired app for each test."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.state = tempfile.TemporaryDirectory(prefix="example-server-")
+        cls.server = server.ExampleServer(HOST, HOST, 0, Path(cls.state.name), wait_s=2).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.state.cleanup()
+
+    def setUp(self):
+        self.app = client.App(HOST, self.server.port)
+        answer = self.app.pair(self.server.new_code())
+        self.assertEqual(answer.status, 201, answer.body)
+
+    # -- the key and pairing ---------------------------------------------------------------------------------
+
+    def test_the_key_is_read_with_nothing_sent(self):
+        before = self.server.requests
+        self.assertEqual(client.read_key(HOST, self.server.port), self.server.pin)
+        self.assertEqual(self.server.requests, before)
+
+    def test_a_server_presenting_another_key_is_sent_nothing(self):
+        before = self.server.requests
+        with self.assertRaises(client.PinMismatch):
+            client.request(HOST, self.server.port, "0" * 64, "GET", "/")
+        self.assertEqual(self.server.requests, before)
+
+    def test_pairing_gives_a_token_once_and_the_profile(self):
+        app = client.App(HOST, self.server.port)
+        code = self.server.new_code()
+        answer = app.pair(f"{code[:3]} {code[3:]}")
+        self.assertEqual(answer.status, 201)
+        doc = answer.json()
+        self.assertEqual(set(doc), {"ok", "device", "token", "profile"})
+        self.assertNotIn("token", doc["device"])
+        self.assertEqual(doc["profile"]["name"], "Example Server")
+        self.assertEqual(app.pin, self.server.pin)
+        again = client.App(HOST, self.server.port).pair(code)
+        self.assertEqual(again.status, 410)
+        self.assertIn("was used", again.json()["error"])
+
+    def test_wrong_codes_are_counted_and_five_end_the_code(self):
+        code = self.server.new_code()
+        wrong = f"{(int(code) + 1) % 10 ** 6:06d}"
+        for left in (4, 3, 2, 1):
+            answer = client.App(HOST, self.server.port).pair(wrong)
+            self.assertEqual(answer.status, 403)
+            self.assertIn(f"{left} {'try' if left == 1 else 'tries'} left", answer.json()["error"])
+        answer = client.App(HOST, self.server.port).pair(wrong)
+        self.assertEqual(answer.status, 410)
+        self.assertEqual(client.App(HOST, self.server.port).pair(code).status, 410)
+
+    def test_the_token_is_needed_and_a_removed_device_is_told(self):
+        me = self.app.get(f"{client.WELL_KNOWN}/me")
+        self.assertEqual(me.status, 200)
+        self.assertEqual(me.json()["device"]["id"], self.app.device["id"])
+        self.assertEqual(self.app.get(f"{client.WELL_KNOWN}/profile").json()["profile"], self.app.profile)
+        stranger = client.request(HOST, self.server.port, self.app.pin, "GET", f"{client.WELL_KNOWN}/me")
+        self.assertEqual(stranger.status, 401)
+        self.assertEqual(stranger.json()["error"], server.UNPAIRED)
+        self.assertTrue(self.server.devices.remove(self.app.device["id"]))
+        gone = self.app.get(f"{client.WELL_KNOWN}/profile")
+        self.assertEqual(gone.status, 401)
+        self.assertIn("Pair it again", gone.json()["fix"])
+
+    def test_a_new_certificate_over_the_same_key_keeps_the_pairing(self):
+        again = server.ExampleServer(HOST, HOST, 0, Path(self.state.name), wait_s=2).start()
+        try:
+            self.assertEqual(again.pin, self.app.pin)
+            self.app.port = again.port
+            self.assertEqual(self.app.get(f"{client.WELL_KNOWN}/me").status, 200)
+        finally:
+            again.stop()
+            self.app.port = self.server.port
+
+    # -- the profile, its pages and icons ------------------------------------------------------------------
+
+    def test_the_navigation_buttons_have_pages_and_icons(self):
+        buttons = self.app.profile["buttons"]
+        self.assertEqual([b["id"] for b in buttons if b["kind"] == "page"], ["home", "pictures", "about"])
+        for b in buttons:
+            if b["kind"] == "page":
+                page = self.app.get(b["path"])
+                self.assertEqual(page.status, 200, b["path"])
+                self.assertTrue(page.headers["Content-Type"].startswith("text/html"))
+            icon = self.app.get(b["icon"])
+            self.assertEqual(icon.headers["Content-Type"], "image/png", b["icon"])
+            self.assertEqual(icon.body[:8], b"\x89PNG\r\n\x1a\n")
+            width, height = struct.unpack(">II", icon.body[16:24])
+            self.assertEqual(width, height, b["icon"])
+            self.assertLessEqual(len(icon.body), 64 * 1024)
+
+    def test_pressing_a_navigation_button_tells_the_server(self):
+        self.app.hello()
+        self.assertEqual(self.server.state_of(self.app.device["id"])["button"], "home")
+        self.assertEqual(self.app.press("about").status, 200)
+        self.assertEqual(self.server.state_of(self.app.device["id"])["button"], "about")
+
+    # -- the agent channel ---------------------------------------------------------------------------------
+
+    def test_the_agent_shows_a_page(self):
+        self.app.hello()
+        agent = in_background(self.server.show, self.app.device["id"], "pictures")
+        poll_until(self.app, "show")
+        agent["thread"].join(10)
+        self.assertEqual(agent["result"]["ok"], True, agent["result"])
+        self.assertEqual(agent["result"]["data"], {"button": "pictures", "url": "/pictures"})
+        self.assertEqual(self.app.shown, "pictures")
+        self.assertEqual(self.server.state_of(self.app.device["id"])["button"], "pictures")
+
+    def test_the_agent_says_a_line(self):
+        self.app.hello()
+        agent = in_background(self.server.say, self.app.device["id"], "The kettle has boiled.")
+        poll_until(self.app, "play")
+        agent["thread"].join(10)
+        self.assertEqual(agent["result"]["data"], {"result": "played"})
+        text, sound = self.app.played[-1]
+        self.assertEqual(text, "The kettle has boiled.")
+        with wave.open(io.BytesIO(sound)) as w:
+            self.assertEqual((w.getframerate(), w.getnchannels()), (speech.RATE, 1))
+            self.assertGreater(w.getnframes(), 0)
+
+    def test_a_line_is_muted_when_the_speaker_is_off(self):
+        self.app.hello()
+        self.app.speaker_on = False
+        agent = in_background(self.server.say, self.app.device["id"], "Quietly, please.")
+        poll_until(self.app, "play")
+        agent["thread"].join(10)
+        self.assertEqual(agent["result"]["data"]["result"], "muted")
+
+    def test_a_command_the_app_does_not_do_is_never_sent(self):
+        self.app.hello()
+        result = self.server.command(self.app.device["id"], "capture", {"prompt": "Show me."}, wait_s=1)
+        self.assertFalse(result["ok"])
+        self.assertIn("doesn't do capture", result["error"])
+        self.assertEqual(self.app.poll(), [])
+
+    def test_an_answer_lost_on_the_way_is_given_again(self):
+        self.app.hello()
+        self.app.poll()
+        after, epoch = self.app.seq, self.app.epoch
+        agent = in_background(self.server.command, self.app.device["id"], "note", {"text": "Once."}, wait_s=10)
+        lost = self.app.poll()
+        self.assertEqual([c["cmd"] for c in lost], ["note"])
+        self.app.seq, self.app.epoch = after, epoch
+        again = self.app.poll()
+        self.assertEqual(again, lost)
+        self.app.obey(again)
+        agent["thread"].join(10)
+        self.assertTrue(agent["result"]["ok"])
+        self.assertEqual(self.app.poll(), [])
+
+    def test_a_newer_poll_ends_the_one_before(self):
+        # A server whose poll waits 20 s, so only the newer poll can end the first one in time.
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            slow = server.ExampleServer(HOST, HOST, 0, Path(state), wait_s=20).start()
+            try:
+                app = client.App(HOST, slow.port)
+                app.pair(slow.new_code())
+                channel = app.profile["features"]["channel"]["path"]
+                ended: dict = {}
+
+                def first_poll():
+                    ended["answer"] = app.get(f"{channel}?after=3&epoch={slow.epoch}").json()
+                    ended["at"] = time.monotonic()
+
+                first = threading.Thread(target=first_poll, daemon=True)
+                first.start()
+                time.sleep(0.5)
+                second_started = time.monotonic()
+                second = in_background(app.get, channel)
+                first.join(5)
+                self.assertIn("at", ended, "the first poll didn't end when the newer one came")
+                self.assertLess(ended["at"] - second_started, 1.5)
+                self.assertEqual(ended["answer"], {"ok": True, "epoch": slow.epoch, "seq": 3, "commands": []})
+            finally:
+                slow.stop()
+            second["thread"].join(5)
+
+    # -- the talk path -----------------------------------------------------------------------------------------
+
+    def test_a_talk_turn_is_heard_and_answered_aloud(self):
+        self.app.hello()
+        last = self.app.press("assistant", tone(1.5))
+        self.assertEqual(last.status, 200)
+        self.assertEqual(last.json(), {"ok": True, "heard": None})
+        poll_until(self.app, "play")
+        self.assertIn("1.5 seconds of sound", self.app.played[-1][0])
+
+    def test_a_talk_part_out_of_order_ends_the_turn(self):
+        path = self.app.profile["features"]["talk"]["path"]
+        headers = {**self.app._auth(), "Content-Type": "application/octet-stream"}
+        answer = client.request(HOST, self.server.port, self.app.pin, "POST",
+                                f"{path}?turn=t1&target=assistant&part=1", tone(0.1), headers)
+        self.assertEqual(answer.status, 409)
+        self.assertIn("Start the turn again", answer.json()["fix"])
+
+    def test_a_talk_turn_to_no_one_is_refused(self):
+        answer = self.app.talk("nobody", tone(0.1))
+        self.assertEqual(answer.status, 404)
+        self.assertIn("assistant", answer.json()["fix"])
+
+    # -- the design's schemas ----------------------------------------------------------------------------------
+
+    def test_the_bodies_follow_the_designs_schemas(self):
+        try:
+            from jsonschema import Draft202012Validator
+            from referencing import Registry, Resource
+        except ImportError:
+            self.skipTest("jsonschema isn't installed")
+        if not SCHEMA.is_dir():
+            self.skipTest("the design's schema/ isn't in this checkout")
+        schemas = [json.loads(p.read_text()) for p in SCHEMA.glob("*.schema.json")]
+        registry = Registry().with_resources((s["$id"], Resource.from_contents(s)) for s in schemas)
+        base = "https://viewer.invalid/contract/v1/"
+
+        def check(ref: str, doc: dict) -> None:
+            errors = [e.message for e in Draft202012Validator({"$ref": base + ref}, registry=registry).iter_errors(doc)]
+            self.assertEqual(errors, [], ref)
+
+        # A server with the profile's usual wait: the class's own waits 2 s, under the schema's least.
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            usual = server.ExampleServer(HOST, HOST, 0, Path(state), wait_s=5).start()
+            try:
+                app = client.App(HOST, usual.port)
+                check("pairing.schema.json#/$defs/pair_answer", app.pair(usual.new_code()).json())
+                check("profile.schema.json", app.profile)
+                check("pairing.schema.json#/$defs/me_answer", app.get(f"{client.WELL_KNOWN}/me").json())
+                check("pairing.schema.json#/$defs/refusal", client.App(HOST, usual.port).pair("000000").json())
+                app.hello()
+                agent = in_background(usual.say, app.device["id"], "Checked against the schema.")
+                commands = poll_until(app, "play")
+                agent["thread"].join(10)
+                check("channel.schema.json#/$defs/poll_answer",
+                      {"ok": True, "epoch": app.epoch, "seq": app.seq, "commands": commands})
+                check("features.schema.json#/$defs/talk_answer", app.press("assistant", tone(0.2)).json())
+            finally:
+                usual.stop()
+
+
+def pinned_connection(port: int, pin: str, host: str = HOST) -> http.client.HTTPSConnection:
+    """One kept-alive connection, opened only to the pinned key."""
+    conn = http.client.HTTPSConnection(host, port, timeout=10, context=client._context())
+    conn.connect()
+    assert selfsigned.spki_sha256(conn.sock.getpeercert(binary_form=True)) == pin
+    return conn
+
+
+def answer_of(conn: http.client.HTTPSConnection, method: str, path: str, body: bytes | None = None,
+              headers: dict | None = None) -> tuple[int, bytes]:
+    conn.request(method, path, body=body, headers=headers or {})
+    answer = conn.getresponse()
+    return answer.status, answer.read()
+
+
+class FailingVoice:
+    name = "a voice that fails"
+
+    def speak(self, text: str) -> tuple[bytes, str]:
+        raise RuntimeError("the voice's engine stopped")
+
+
+class FailingEars:
+    name = "ears that fail"
+
+    def hear(self, pcm: bytes, rate: int = speech.RATE) -> str | None:
+        raise RuntimeError("the recogniser couldn't be reached")
+
+
+class ServerFaultsTest(unittest.TestCase):
+    """What the server does when things go wrong, and what it keeps on the disk."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.state = tempfile.TemporaryDirectory(prefix="example-server-")
+        cls.server = server.ExampleServer(HOST, HOST, 0, Path(cls.state.name), wait_s=2).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.state.cleanup()
+
+    def setUp(self):
+        self.app = client.App(HOST, self.server.port)
+        self.assertEqual(self.app.pair(self.server.new_code()).status, 201)
+        self.auth = {"Authorization": f"Bearer {self.app.token}"}
+
+    def refusal(self, answer: client.Answer, status: int) -> dict:
+        self.assertEqual(answer.status, status, answer.body[:200])
+        self.assertEqual(answer.headers["Content-Type"], "application/json")
+        doc = answer.json()
+        self.assertFalse(doc["ok"])
+        self.assertTrue(doc["error"])
+        return doc
+
+    def raw(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None) -> client.Answer:
+        return client.request(HOST, self.server.port, self.app.pin, method, path, body, headers)
+
+    # Listening on IPv6, and on every address at once.
+    def test_it_listens_on_every_address_and_on_ipv6(self):
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind(("::1", 0))
+        except OSError as e:
+            self.skipTest(f"this machine has no IPv6 to listen on: {e}")
+        for listen, reach in (("::", HOST), ("::", "::1"), ("::1", "::1")):
+            with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+                there = server.ExampleServer("localhost", listen, 0, Path(state), wait_s=2).start()
+                try:
+                    app = client.App(reach, there.port)
+                    self.assertEqual(app.pair(there.new_code()).status, 201, (listen, reach))
+                finally:
+                    there.stop()
+
+    # A refused request's body, on a kept-alive connection.
+    def test_a_refused_post_never_garbles_the_next_request(self):
+        conn = pinned_connection(self.server.port, self.server.pin)
+        try:
+            talk = "/viewer/talk?turn=t&target=assistant&part=0"
+            status, _ = answer_of(conn, "POST", talk, b"A" * 200, {"Authorization": "Bearer nobody"})
+            self.assertEqual(status, 401)
+            status, body = answer_of(conn, "GET", "/.well-known/viewer/me", headers=self.auth)
+            self.assertEqual(status, 200, body[:200])
+            self.assertEqual(json.loads(body)["device"]["id"], self.app.device["id"])
+            status, _ = answer_of(conn, "POST", "/nowhere", b"B" * 50)
+            self.assertEqual(status, 404)
+            status, body = answer_of(conn, "GET", "/.well-known/viewer/me", headers=self.auth)
+            self.assertEqual(status, 200, body[:200])
+        finally:
+            conn.close()
+
+    # Errors, every one answered in words.
+    def test_a_bad_hello_is_refused_in_words(self):
+        answer = self.app.post_events([{"event": "hello", "does": 5}])
+        self.assertIn("list of command names", self.refusal(answer, 400)["error"])
+
+    def test_an_unexpected_error_is_answered_in_words_and_logged(self):
+        with mock.patch.object(self.server, "take_events", side_effect=RuntimeError("something broke")), \
+                self.assertLogs("example", "WARNING") as logged:
+            answer = self.app.hello()
+        self.assertIn("RuntimeError", self.refusal(answer, 500)["error"])
+        self.assertIn("something broke", "\n".join(logged.output))
+
+    def test_ears_that_fail_are_said_in_words(self):
+        with mock.patch.object(self.server, "ears", FailingEars()), self.assertLogs("example", "WARNING"):
+            answer = self.app.press("assistant", tone(0.2))
+        self.assertIn("couldn't be reached", self.refusal(answer, 502)["error"])
+
+    # A failing voice, on the terminal and in a reply.
+    def test_a_voice_that_fails_never_ends_the_server(self):
+        device = self.app.device["id"]
+        with mock.patch.object(self.server, "voice", FailingVoice()), self.assertLogs("example", "INFO") as logged:
+            server.run_terminal(self.server, [f"say {device} Hello.", "devices"])
+            self.server.answer_aloud(self.app.device, "assistant", "hello", 1.0)
+            time.sleep(0.5)
+        said = "\n".join(logged.output)
+        self.assertIn("say didn't work: the voice's engine stopped", said)
+        self.assertIn("couldn't be said: the voice's engine stopped", said)
+        self.assertIn(device, said)
+        self.assertEqual(self.app.get("/.well-known/viewer/me").status, 200)
+
+    # Removing a paired device.
+    def test_the_terminal_removes_a_device_and_its_channel(self):
+        device = self.app.device["id"]
+        self.app.hello()
+        self.assertIn(device, self.server._channels)
+        server.run_terminal(self.server, [f"remove {device}"])
+        self.assertNotIn(device, self.server._channels)
+        self.assertNotIn(device, {d["id"] for d in self.server.devices.listed()})
+        self.assertIn("Pair it again", self.refusal(self.app.get("/.well-known/viewer/me"), 401)["fix"])
+        with self.assertLogs("example", "INFO") as logged:
+            server.run_terminal(self.server, [f"remove {device}"])
+        self.assertIn("There's no paired device", "\n".join(logged.output))
+
+    def test_removing_a_device_ends_its_waiting_poll(self):
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            slow = server.ExampleServer(HOST, HOST, 0, Path(state), wait_s=20).start()
+            try:
+                app = client.App(HOST, slow.port)
+                app.pair(slow.new_code())
+                waiting = in_background(app.poll)
+                time.sleep(0.5)
+                removed_at = time.monotonic()
+                self.assertTrue(slow.remove(app.device["id"]))
+                waiting["thread"].join(5)
+                self.assertEqual(waiting.get("result"), [])
+                self.assertLess(time.monotonic() - removed_at, 2)
+            finally:
+                slow.stop()
+
+    # A talk turn's bounds.
+    def test_a_turn_is_bounded_in_length_and_in_time(self):
+        talk = "/viewer/talk?turn=long&target=assistant"
+        headers = {**self.auth, "Content-Type": "application/octet-stream"}
+        with mock.patch.object(self.server, "max_turn_bytes", 4000):
+            self.assertEqual(self.raw("POST", f"{talk}&part=0", tone(0.09), headers).status, 200)
+            doc = self.refusal(self.raw("POST", f"{talk}&part=1", tone(0.09), headers), 413)
+            self.assertIn("at most 0 seconds", doc["error"])
+        self.assertNotIn((self.app.device["id"], "long"), self.server._turns)
+        idle = "/viewer/talk?turn=idle&target=assistant"
+        with mock.patch.object(self.server, "turn_idle_s", 0.2):
+            self.assertEqual(self.raw("POST", f"{idle}&part=0", tone(0.05), headers).status, 200)
+            time.sleep(0.4)
+            self.refusal(self.raw("POST", f"{idle}&part=1", tone(0.05), headers), 409)
+        self.assertNotIn((self.app.device["id"], "idle"), self.server._turns)
+
+    def test_a_device_holds_only_a_few_turns_open(self):
+        headers = {**self.auth, "Content-Type": "application/octet-stream"}
+        with mock.patch.object(self.server, "max_open_turns", 2):
+            for turn in ("one", "two"):
+                self.assertEqual(self.raw("POST", f"/viewer/talk?turn={turn}&target=assistant&part=0",
+                                          tone(0.05), headers).status, 200)
+            doc = self.refusal(self.raw("POST", "/viewer/talk?turn=three&target=assistant&part=0",
+                                        tone(0.05), headers), 429)
+            self.assertIn("2 talk turns open already", doc["error"])
+            self.assertEqual(self.raw("POST", "/viewer/talk?turn=one&target=assistant&part=1&end=1",
+                                      tone(0.05), headers).status, 200)
+            self.assertEqual(self.raw("POST", "/viewer/talk?turn=three&target=assistant&part=0",
+                                      tone(0.05), headers).status, 200)
+        self.server._turns.clear()
+
+    # A body that's declared and never sent.
+    def test_a_body_that_never_comes_is_answered_in_words(self):
+        token = self.app.token.encode()
+        with mock.patch.object(self.server, "body_read_s", 0.5):
+            started = time.monotonic()
+            got = self.raw_bytes(b"POST /viewer/channel HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + token
+                                 + b"\r\nContent-Length: 100\r\n\r\n")
+            head, _, body = got.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 408"), head[:60])
+            self.assertIn("didn't come", json.loads(body)["error"])
+            # Refused for its missing token, with its body never sent: still answered.
+            got = self.raw_bytes(b"POST /viewer/channel HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n")
+            head, _, body = got.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 401"), head[:60])
+            self.assertEqual(json.loads(body)["error"], server.UNPAIRED)
+            self.assertLess(time.monotonic() - started, 5)
+
+    # The HTTP layer's own refusals.
+    def test_the_http_layers_own_refusals_are_words(self):
+        self.assertIn("doesn't take PUT", self.refusal(self.raw("PUT", "/", None, self.auth), 501)["error"])
+        # A request line that can't be read is answered as HTTP/0.9 is, with no head: just the words.
+        self.assertIn("couldn't be read", json.loads(self.raw_bytes(b"NOT A REQUEST AT ALL\r\n"))["error"])
+        # A header line over the server's 65,536 bytes is answered with a head, and the words. It's
+        # sent to that length exactly, so nothing is left unread to reset the connection.
+        line = b"X-Long: " + b"a" * (65537 - len(b"X-Long: "))
+        head, _, body = self.raw_bytes(b"GET / HTTP/1.1\r\n" + line).partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 431"), head[:60])
+        self.assertIn(b"application/json", head)
+        self.assertIn("headers are too long", json.loads(body)["error"])
+
+    def raw_bytes(self, request: bytes) -> bytes:
+        with socket.create_connection((HOST, self.server.port), timeout=10) as raw, \
+                client._context().wrap_socket(raw) as tls:
+            tls.sendall(request)
+            got = b""
+            while chunk := tls.recv(4096):
+                got += chunk
+        return got
+
+    # The code's life, the channel's rules, events, refusals, and the files kept private.
+    def test_an_old_code_is_refused(self):
+        code = self.server.new_code()
+        self.server.code._until = time.monotonic() - 1
+        self.assertIn("it ended", self.refusal(client.App(HOST, self.server.port).pair(code), 410)["error"])
+
+    def test_the_right_code_with_a_newline_pairs(self):
+        self.assertEqual(client.App(HOST, self.server.port).pair(self.server.new_code() + "\n").status, 201)
+
+    def test_a_command_no_poll_takes_is_dropped_and_a_taken_one_is_kept(self):
+        self.app.hello()
+        device = self.app.device["id"]
+        with mock.patch.object(server, "HOLD_S", 0.3):
+            result = self.server.command(device, "note", {"text": "Nobody asked."}, wait_s=2)
+            self.assertIn("didn't take it", result["error"])
+            self.app.poll()
+            after, epoch = self.app.seq, self.app.epoch
+            agent = in_background(self.server.command, device, "note", {"text": "Taken."}, wait_s=5)
+            taken = self.app.poll()
+            self.assertEqual([c["args"]["text"] for c in taken], ["Taken."])
+            time.sleep(0.6)
+            self.app.seq, self.app.epoch = after, epoch
+            self.assertEqual(self.app.poll(), taken)
+            self.app.obey(taken)
+            agent["thread"].join(5)
+            self.assertTrue(agent["result"]["ok"])
+
+    def test_a_changed_epoch_gives_every_command(self):
+        ch = self.server.channel(self.app.device["id"])
+        with ch.cond:
+            self.server._queue(ch, "note", {"text": "Twice."})
+            seq = ch.seq
+        # Asked after this very command, but in an old epoch: only the epoch rule gives it.
+        self.app.epoch, self.app.seq = "an-old-epoch", seq
+        self.assertEqual([c["args"]["text"] for c in self.app.poll()], ["Twice."])
+        # The same `after` in this epoch says the app has it, and nothing comes.
+        self.app.epoch, self.app.seq = self.server.epoch, seq
+        self.assertEqual(self.app.poll(), [])
+
+    def test_a_poll_gives_at_most_20_commands(self):
+        ch = self.server.channel(self.app.device["id"])
+        with ch.cond:
+            for i in range(25):
+                self.server._queue(ch, "note", {"text": str(i)})
+        first = self.app.poll()
+        self.assertEqual(len(first), 20)
+        self.assertEqual(self.app.seq, first[-1]["seq"])
+        self.assertEqual([c["args"]["text"] for c in self.app.poll()], [str(i) for i in range(20, 25)])
+
+    def test_connected_lasts_10_seconds_after_a_poll(self):
+        device = self.app.device["id"]
+        with mock.patch.object(server, "CONNECTED_S", 0.3):
+            self.app.poll()
+            self.assertTrue(self.server.connected(device))
+            time.sleep(0.4)
+            self.assertFalse(self.server.connected(device))
+            waiting = in_background(self.app.poll)
+            time.sleep(0.5)
+            self.assertTrue(self.server.connected(device))
+            waiting["thread"].join(5)
+
+    def test_pressed_and_bye_reach_the_server(self):
+        pressed = []
+        with mock.patch.object(self.server, "on_pressed", lambda device, button: pressed.append(button)):
+            self.assertEqual(self.app.post_events([{"event": "pressed", "button": "about"}]).status, 204)
+        self.assertEqual(pressed, ["about"])
+        self.app.hello()
+        self.assertIsNotNone(self.server.state_of(self.app.device["id"]))
+        self.app.post_events([{"event": "bye"}])
+        self.assertIsNone(self.server.state_of(self.app.device["id"]))
+
+    def test_a_line_is_given_only_to_its_own_device(self):
+        other = client.App(HOST, self.server.port)
+        other.pair(self.server.new_code())
+        self.app.hello()
+        agent = in_background(self.server.say, self.app.device["id"], "Just for you.")
+        commands = poll_until(self.app, "play")
+        agent["thread"].join(10)
+        audio = next(c for c in commands if c["cmd"] == "play")["args"]["audio"]
+        self.assertEqual(self.app.get(audio).status, 200)
+        self.refusal(other.get(audio), 404)
+
+    def test_the_refusals_are_in_words(self):
+        talk = "/viewer/talk?target=assistant&part=0"
+        headers = {**self.auth, "Content-Type": "application/octet-stream"}
+        self.assertIn("Name the turn", self.refusal(self.raw("POST", f"{talk}&turn=a%20b", tone(0.01), headers), 400)["error"])
+        self.assertIn("even number", self.refusal(self.raw("POST", f"{talk}&turn=odd", b"abc", headers), 400)["error"])
+        self.refusal(self.raw("POST", f"{talk}&turn=big", b"\0" * (server.MAX_PART + 2), headers), 413)
+        self.refusal(self.app.get("/viewer/channel?after=x"), 400)
+        bad_json = self.raw("POST", "/viewer/channel", b"{not json", {**self.auth, "Content-Type": "application/json"})
+        self.assertIn("isn't JSON", self.refusal(bad_json, 400)["error"])
+        conn = pinned_connection(self.server.port, self.server.pin)
+        try:
+            conn.putrequest("POST", "/viewer/channel")
+            conn.putheader("Authorization", f"Bearer {self.app.token}")
+            conn.endheaders()
+            answer = conn.getresponse()
+            self.assertEqual(answer.status, 411)
+            answer.read()
+        finally:
+            conn.close()
+        self.refusal(self.app.get("/icons/nothing.png"), 404)
+        self.refusal(self.app.get("/no/such/page"), 404)
+        self.assertEqual(self.raw("HEAD", "/viewer/channel", headers=self.auth).status, 405)
+
+    def test_the_key_and_the_devices_are_kept_private(self):
+        folder = Path(self.state.name)
+        for name in ("key.pem", "devices.json"):
+            self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
+        self.assertNotIn(self.app.token, (folder / "devices.json").read_text())
+
+
+class TerminalAndEnginesChoiceTest(unittest.TestCase):
+    """The terminal's commands, and the voice and ears chosen from the flags and the environment."""
+
+    def test_the_terminal_commands(self):
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            ours = server.ExampleServer(HOST, HOST, 0, Path(state), wait_s=2).start()
+            try:
+                app = client.App(HOST, ours.port)
+                app.pair(ours.new_code())
+                app.hello()
+                device = app.device["id"]
+                polling = threading.Event()
+
+                def keep_polling():
+                    while not polling.is_set():
+                        app.obey(app.poll())
+
+                poller = threading.Thread(target=keep_polling, daemon=True)
+                poller.start()
+                with self.assertLogs("example", "INFO") as logged:
+                    server.run_terminal(ours, ["code", "devices", f"show {device} about", f"say {device} Hi there.",
+                                               "nonsense", "quit", f"remove {device}"])
+                polling.set()
+                poller.join(5)
+                said = "\n".join(logged.output)
+                self.assertIn("In the app, type:", said)
+                self.assertIn(f"{device} Example iPad (ipad)", said)
+                self.assertIn("'data': {'button': 'about', 'url': '/about'}", said)
+                self.assertIn("'result': 'played'", said)
+                self.assertIn(server.HELP, said)
+                self.assertIn(device, {d["id"] for d in ours.devices.listed()}, "a line after quit was run")
+            finally:
+                ours.stop()
+
+    def test_the_voice_and_ears_chosen(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EXAMPLE_GOOGLE_API_KEY", None)
+            voice, ears = server._voice_and_ears("chime", "none", "", "")
+            self.assertIsInstance(voice, speech.ChimeVoice)
+            self.assertIsInstance(ears, speech.DeafEars)
+            voice, ears = server._voice_and_ears("auto", "auto", "", "")
+            self.assertIsInstance(voice, speech.ChimeVoice)
+            self.assertIsInstance(ears, speech.DeafEars)
+            for flags, words in ((("cloud", "none"), "need a Google Cloud API key"),
+                                 (("chime", "cloud"), "need a Google Cloud API key"),
+                                 (("piper", "none"), "--voice piper needs"),
+                                 (("chime", "vosk"), "--ears vosk needs")):
+                with self.assertRaises(SystemExit) as said:
+                    server._voice_and_ears(*flags, "", "")
+                self.assertIn(words, str(said.exception))
+            os.environ["EXAMPLE_GOOGLE_API_KEY"] = "EXAMPLE-not-a-real-key"
+            voice, ears = server._voice_and_ears("cloud", "cloud", "", "")
+            self.assertIsInstance(voice, speech.CloudVoice)
+            self.assertIsInstance(ears, speech.CloudEars)
+
+
+class _FakeCloud(http.server.ThreadingHTTPServer):
+    """Google Cloud's two speech endpoints, faked on this machine: each request is kept, and answered
+    as Google documents, or refused when `refuse` is set."""
+
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__((HOST, 0), _FakeCloudHandler)
+        self.seen: list[dict] = []
+        self.refuse = False
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def url(self, path: str) -> str:
+        return f"http://{HOST}:{self.server_address[1]}{path}"
+
+
+class _FakeCloudHandler(http.server.BaseHTTPRequestHandler):
+    server: _FakeCloud
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append({"path": self.path, "key": self.headers.get("X-Goog-Api-Key"),
+                                 "type": self.headers.get("Content-Type"), "body": body})
+        if self.server.refuse:
+            status, doc = 403, {"error": {"code": 403, "message": "API key not valid. Please pass a valid API key."}}
+        elif self.path == "/v1/text:synthesize":
+            status, doc = 200, {"audioContent": base64.b64encode(speech.ChimeVoice().speak("x")[0]).decode()}
+        else:
+            status, doc = 200, {"results": [{"alternatives": [{"transcript": "please open the door", "confidence": 0.9}]}]}
+        out = json.dumps(doc).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+class GoogleCloudRequestsTest(unittest.TestCase):
+    """Google Cloud's voice and ears ask as Google documents, checked against a fake here."""
+
+    KEY = "EXAMPLE-not-a-real-key"
+
+    def setUp(self):
+        self.fake = _FakeCloud()
+
+    def tearDown(self):
+        self.fake.shutdown()
+        self.fake.server_close()
+
+    def test_the_voice_asks_for_16_khz_wav_with_the_key_in_a_header(self):
+        voice = speech.CloudVoice(self.KEY, url=self.fake.url("/v1/text:synthesize"))
+        sound, kind = voice.speak("The kettle has boiled.")
+        self.assertEqual(kind, "audio/wav")
+        self.assertEqual(speech.pcm_of_wav(sound)[1], speech.RATE)
+        seen = self.fake.seen[-1]
+        self.assertEqual((seen["path"], seen["key"], seen["type"]),
+                         ("/v1/text:synthesize", self.KEY, "application/json"))
+        self.assertEqual(seen["body"], {"input": {"text": "The kettle has boiled."},
+                                        "voice": {"languageCode": "en-US"},
+                                        "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 16000}})
+
+    def test_the_ears_send_16_bit_samples_and_read_the_words(self):
+        ears = speech.CloudEars(self.KEY, url=self.fake.url("/v1/speech:recognize"))
+        pcm = tone(0.5)
+        self.assertEqual(ears.hear(pcm), "please open the door")
+        seen = self.fake.seen[-1]
+        self.assertEqual((seen["path"], seen["key"]), ("/v1/speech:recognize", self.KEY))
+        self.assertEqual(seen["body"]["config"], {"encoding": "LINEAR16", "sampleRateHertz": 16000,
+                                                  "languageCode": "en-US"})
+        self.assertEqual(base64.b64decode(seen["body"]["audio"]["content"]), pcm)
+
+    def test_the_key_never_goes_in_the_url(self):
+        speech.CloudVoice(self.KEY, url=self.fake.url("/v1/text:synthesize")).speak("Hello.")
+        self.assertNotIn(self.KEY, self.fake.seen[-1]["path"])
+
+    def test_a_refusal_is_said_in_words(self):
+        self.fake.refuse = True
+        with self.assertRaises(RuntimeError) as said:
+            speech.CloudEars(self.KEY, url=self.fake.url("/v1/speech:recognize")).hear(tone(0.1))
+        self.assertIn("(403): API key not valid", str(said.exception))
+        self.assertNotIn(self.KEY, str(said.exception))
+
+    def test_the_key_is_in_no_answer_and_no_log(self):
+        self.fake.refuse = True
+        ears = speech.CloudEars(self.KEY, url=self.fake.url("/v1/speech:recognize"))
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            ours = server.ExampleServer(HOST, HOST, 0, Path(state), ears=ears, wait_s=2).start()
+            try:
+                app = client.App(HOST, ours.port)
+                app.pair(ours.new_code())
+                with self.assertLogs("example", "DEBUG") as logged:
+                    answer = app.press("assistant", tone(0.2))
+                self.assertEqual(answer.status, 502)
+                self.assertIn("API key not valid", answer.json()["error"])
+                self.assertNotIn(self.KEY, answer.body.decode())
+                self.assertNotIn(self.KEY, "\n".join(logged.output))
+            finally:
+                ours.stop()
+
+
+def _vosk_model() -> str:
+    return os.environ.get("EXAMPLE_VOSK_MODEL", "")
+
+
+def _piper_voice() -> str:
+    return os.environ.get("EXAMPLE_PIPER_VOICE", "")
+
+
+class NoAccountEnginesTest(unittest.TestCase):
+    """Piper and Vosk, which need no account and no network, tried when they're installed."""
+
+    def need_piper(self):
+        if not speech.PiperVoice.installed():
+            self.skipTest("Piper isn't installed: neither the piper-tts package nor a piper program")
+        if not _piper_voice() or not Path(_piper_voice()).is_file():
+            self.skipTest("there's no Piper voice: set EXAMPLE_PIPER_VOICE to a voice's .onnx file")
+
+    def need_vosk(self):
+        if not speech.VoskEars.installed():
+            self.skipTest("the vosk package isn't installed")
+        if not _vosk_model() or not Path(_vosk_model()).is_dir():
+            self.skipTest("there's no Vosk model: set EXAMPLE_VOSK_MODEL to a model's folder")
+
+    def test_piper_says_a_line(self):
+        self.need_piper()
+        sound, kind = speech.PiperVoice(_piper_voice()).speak("The kettle has boiled.")
+        self.assertEqual(kind, "audio/wav")
+        pcm, rate = speech.pcm_of_wav(sound)
+        self.assertGreater(len(pcm) / 2 / rate, 0.5)
+        with wave.open(io.BytesIO(sound)) as w:
+            self.assertEqual(w.getnframes() * 2, len(pcm))
+
+    def test_vosk_hears_piper(self):
+        self.need_piper()
+        self.need_vosk()
+        pcm, rate = speech.pcm_of_wav(speech.PiperVoice(_piper_voice()).speak("Please open the door.")[0])
+        heard = speech.VoskEars(_vosk_model()).hear(speech.resample(pcm, rate), speech.RATE) or ""
+        self.assertIn("open the door", heard)
+
+    def test_a_talk_turn_heard_by_vosk_is_answered_by_piper(self):
+        self.need_piper()
+        self.need_vosk()
+        with tempfile.TemporaryDirectory(prefix="example-server-") as state:
+            ours = server.ExampleServer(HOST, HOST, 0, Path(state), voice=speech.PiperVoice(_piper_voice()),
+                                        ears=speech.VoskEars(_vosk_model()), wait_s=2).start()
+            try:
+                app = client.App(HOST, ours.port)
+                app.pair(ours.new_code())
+                app.hello()
+                pcm, rate = speech.pcm_of_wav(speech.PiperVoice(_piper_voice()).speak("Please open the door.")[0])
+                answer = app.press("assistant", speech.resample(pcm, rate))
+                self.assertIn("open the door", answer.json()["heard"] or "")
+                poll_until(app, "play")
+                text, sound = app.played[-1]
+                self.assertTrue(text.startswith("You said: "), text)
+                self.assertIn("open the door", text)
+                self.assertEqual(sound[:4], b"RIFF")
+            finally:
+                ours.stop()
+
+
+class GoogleCloudTest(unittest.TestCase):
+    """The real Google Cloud calls, made only with a key."""
+
+    def test_google_cloud_hears_what_it_said(self):
+        key = os.environ.get("EXAMPLE_GOOGLE_API_KEY", "")
+        if not key:
+            self.skipTest("no EXAMPLE_GOOGLE_API_KEY: the real Google Cloud calls need a key, and none is set")
+        sound, kind = speech.CloudVoice(key).speak("The kettle has boiled.")
+        self.assertEqual(kind, "audio/wav")
+        pcm, rate = speech.pcm_of_wav(sound)
+        heard = speech.CloudEars(key).hear(pcm, rate) or ""
+        self.assertIn("kettle", heard.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

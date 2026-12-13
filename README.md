@@ -9,3 +9,19 @@ moves to another paired server at any time.
 
 Status: design. The design for review is [docs/DESIGN.md](docs/DESIGN.md), on its way. The
 licence, the store name and the platforms are the owner's choices, still open.
+
+## The example server
+
+[example/](example/README.md) is a small server, in Python with its standard library alone, that
+the app pairs with: pairing with a code and a pinned key, navigation buttons, the agent channel, a
+talk button, and a voice and ears: Piper and Vosk with no account, or Google Cloud with a key.
+It's its own test:
+
+    python3 -m unittest discover -s example -v
+
+Its buttons' icons are from GNOME's
+[Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit), which says of
+itself: *"It is liberally licensed (CC0) not to excluding any kind of application, including
+proprietary."* They're in the public domain under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/); [example/README.md](example/README.md)
+says which icons, and how they're used.

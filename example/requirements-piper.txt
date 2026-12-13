@@ -1,0 +1,2 @@
+# The optional Piper voice, run as its own program. piper-tts is GPL-3.0-or-later.
+piper-tts==1.9.1

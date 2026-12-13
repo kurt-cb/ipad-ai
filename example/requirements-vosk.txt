@@ -1,0 +1,2 @@
+# The optional Vosk ears. Vosk is Apache-2.0; its wheels carry a native library.
+vosk==0.3.45
