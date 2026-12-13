@@ -1,0 +1,31 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: the schemas' tests and the example server's
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: the tests' packages, pinned
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet "jsonschema==4.26.0" "pytest==9.1.1"
+          .venv/bin/python --version
+      - name: the design's schemas
+        run: |
+          set -o pipefail
+          .venv/bin/python -m pytest schema/tests -q 2>&1 | tee schema-tests.log \
+            || { .venv/bin/python .github/annotate.py pytest schema-tests.log; exit 1; }
+      - name: the example server, with no keys and no models, so those tests say why they skip
+        run: |
+          set -o pipefail
+          .venv/bin/python -m unittest discover -s example -v 2>&1 | tee example-tests.log \
+            || { .venv/bin/python .github/annotate.py unittest example-tests.log; exit 1; }
