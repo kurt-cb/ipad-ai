@@ -543,6 +543,15 @@ class ServerFaultsTest(unittest.TestCase):
         self.server.code._until = time.monotonic() - 1
         self.assertIn("it ended", self.refusal(client.App(HOST, self.server.port).pair(code), 410)["error"])
 
+    def test_a_code_lasts_five_minutes_unless_the_server_is_given_another_life(self):
+        before = time.monotonic()
+        self.server.new_code()
+        self.assertEqual(server.CODE_LIFE_S, 300)
+        self.assertAlmostEqual(self.server.code._until - before, 300, delta=5)
+        longer = server.Code(3600)
+        longer.new()
+        self.assertAlmostEqual(longer._until - time.monotonic(), 3600, delta=5)
+
     def test_the_right_code_with_a_newline_pairs(self):
         self.assertEqual(client.App(HOST, self.server.port).pair(self.server.new_code() + "\n").status, 201)
 

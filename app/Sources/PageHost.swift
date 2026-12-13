@@ -1,0 +1,285 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// An address the app stopped a page from going to, and why.
+struct Stopped: Identifiable, Equatable {
+    let id = UUID()
+    let server: String
+    let button: String
+    let url: String
+    let reason: String
+    let at: Date
+}
+
+/// The addresses stopped in this run of the app, newest first, at most 100.
+final class StoppedLog: ObservableObject {
+    @Published private(set) var entries: [Stopped] = []
+
+    func add(_ entry: Stopped) {
+        entries.insert(entry, at: 0)
+        if entries.count > 100 {
+            entries.removeLast(entries.count - 100)
+        }
+    }
+}
+
+/// Whether a page may go to a URL: to the paired server, over https or wss, or to what stays in
+/// the page (about:, blob:, data:). Only another server is refused.
+enum Origin {
+    static func allows(_ url: URL?, _ address: ServerAddress) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased() else { return true }
+        if ["about", "blob", "data"].contains(scheme) { return true }
+        guard scheme == "https" || scheme == "wss", let host = url.host?.lowercased() else { return false }
+        let bare = address.host.lowercased()
+        return (host == bare || host == "[\(bare)]") && (url.port ?? ServerAddress.defaultPort) == address.port
+    }
+
+    /// The content rules that block every load from another server: the server's own over https
+    /// and wss, and what stays in the page, pass. Nothing is recorded of what's blocked.
+    static func rules(_ address: ServerAddress) -> String {
+        // A URL leaves out the port when it's 443, as the origin does.
+        let authority = String(address.origin.dropFirst("https://".count))
+        func pattern(_ scheme: String) -> String {
+            NSRegularExpression.escapedPattern(for: "\(scheme)://\(authority)/")
+                .replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        let pass = [pattern("https"), pattern("wss"), "about:", "blob:", "data:"].map {
+            #"{"trigger": {"url-filter": "^\#($0)"}, "action": {"type": "ignore-previous-rules"}}"#
+        }
+        return "[" + ([#"{"trigger": {"url-filter": ".*"}, "action": {"type": "block"}}"#] + pass).joined(separator: ",\n ") + "]"
+    }
+
+    /// The rules compiled by WebKit, or why they couldn't be.
+    @MainActor
+    static func compile(_ address: ServerAddress, identifier: String) async -> Result<WKContentRuleList, ViewerError> {
+        await withCheckedContinuation { (done: CheckedContinuation<Result<WKContentRuleList, ViewerError>, Never>) in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: identifier, encodedContentRuleList: rules(address)) { list, error in
+                    if let list {
+                        done.resume(returning: .success(list))
+                    } else {
+                        done.resume(returning: .failure(.words(
+                            "This server's pages can't be shown: the app couldn't set the rules that keep them to "
+                            + "\(address.shown) (\(error?.localizedDescription ?? "no reason given")).",
+                            fix: "Pair with the server by its address, in plain letters and digits.")))
+                    }
+            }
+        }
+    }
+
+    static func ruleIdentifier(_ pairing: Pairing) -> String {
+        "viewer-\(pairing.storeId.uuidString)"
+    }
+}
+
+/// One pairing's pages: a web view for each page button, kept alive once shown, all in the
+/// pairing's own web data store, trusting only the pinned key and going nowhere but the server.
+///
+/// References: docs/DESIGN.md, sections 1 and 2
+@MainActor
+final class PageHost: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    let pairing: Pairing
+    let profile: Profile
+    let token: String?
+    let stopped: StoppedLog
+    let store: WKWebsiteDataStore
+
+    @Published var shown: String
+    @Published private(set) var opened: [String] = []
+    @Published var words: ViewerError?
+    @Published private(set) var icons: [String: UIImage] = [:]
+    /// The page buttons whose page has finished loading.
+    @Published private(set) var loaded: Set<String> = []
+    @Published private(set) var ready = false
+
+    private var views: [String: WKWebView] = [:]
+    private var rules: WKContentRuleList?
+    private var preparing: Task<Void, Never>?
+    private var closed = false
+    /// The server presented another key than the pinned one: that's what's said, not the load that
+    /// fails after it.
+    private var keyRefused = false
+
+    init(pairing: Pairing, profile: Profile, token: String?, stopped: StoppedLog) {
+        self.pairing = pairing
+        self.profile = profile
+        self.token = token
+        self.stopped = stopped
+        self.store = WKWebsiteDataStore(forIdentifier: pairing.storeId)
+        self.shown = profile.startPage?.id ?? ""
+        super.init()
+    }
+
+    /// Start preparing the pages, once.
+    func start() {
+        if preparing == nil {
+            preparing = Task { await prepare() }
+        }
+    }
+
+    /// Wait until the pages are prepared, or have failed to be.
+    func prepared() async {
+        start()
+        await preparing?.value
+    }
+
+    /// Set the device's cookie and the content rules, then open the start page and any page that
+    /// runs under the others. Rules that can't be compiled open no page, and say why.
+    private func prepare() async {
+        guard !ready, !closed else { return }
+        if let cookie = profile.features.deviceCookie, let token {
+            for path in cookie.paths {
+                if let c = HTTPCookie(properties: [
+                    .name: cookie.name, .value: token, .domain: pairing.address.host, .path: path,
+                    .secure: "TRUE", HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+                ]) {
+                    await store.httpCookieStore.setCookie(c)
+                }
+            }
+        }
+        switch await Origin.compile(pairing.address, identifier: Origin.ruleIdentifier(pairing)) {
+        case let .success(list):
+            rules = list
+        case let .failure(e):
+            words = e
+            return
+        }
+        guard !closed else { return }
+        ready = true
+        for button in profile.pages {
+            if case let .page(_, keep, _) = button.kind, keep == .under { open(button.id) }
+        }
+        open(shown)
+        await loadIcons()
+    }
+
+    /// Show a page button's page, loading it the first time.
+    func show(_ id: String) {
+        open(id)
+        shown = id
+    }
+
+    func view(_ id: String) -> WKWebView? {
+        views[id]
+    }
+
+    /// Take the pages down: stop them, take them out of the window and let them go, so the web
+    /// data store is no longer in use.
+    func close() {
+        closed = true
+        preparing?.cancel()
+        for view in views.values {
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.uiDelegate = nil
+            view.removeFromSuperview()
+        }
+        views = [:]
+        opened = []
+        ready = false
+    }
+
+    private func open(_ id: String) {
+        guard ready, !closed, views[id] == nil, let button = profile.pages.first(where: { $0.id == id }),
+              let path = button.path, let url = pairing.address.url(path) else { return }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        if let rules { configuration.userContentController.add(rules) }
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.accessibilityIdentifier = "page-\(id)"
+        views[id] = view
+        opened.append(id)
+        view.load(URLRequest(url: url))
+    }
+
+    private func button(of webView: WKWebView) -> String {
+        views.first { $0.value === webView }?.key ?? "?"
+    }
+
+    // -- WKNavigationDelegate ------------------------------------------------------------------
+
+    func webView(_ webView: WKWebView,
+                 respondTo challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        let (disposition, credential, presented) = Pin.answer(challenge, pin: pairing.pin)
+        if disposition == .cancelAuthenticationChallenge, presented != nil {
+            keyRefused = true
+            words = ViewerError.unreachable(URLError(.cancelled), address: pairing.address, presented: presented,
+                                            pin: pairing.pin)
+        }
+        return (disposition, credential)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
+        let url = navigationAction.request.url
+        if Origin.allows(url, pairing.address) { return .allow }
+        let reason = "Not this server's address: the app is paired with \(pairing.address.origin)."
+        let entry = Stopped(server: pairing.name, button: button(of: webView), url: url?.absoluteString ?? "?",
+                            reason: reason, at: Date())
+        stopped.add(entry)
+        words = .words("A page tried to go to \(entry.url), and was stopped.", fix: reason)
+        return .cancel
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loaded.insert(button(of: webView))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        said(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        said(error)
+    }
+
+    private func said(_ error: Error) {
+        let e = error as NSError
+        // A navigation the app cancelled ends this way, and was said already.
+        if e.domain == "WebKitErrorDomain" && e.code == 102 { return }
+        if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
+        if keyRefused {
+            keyRefused = false
+            return
+        }
+        words = ViewerError.unreachable(error, address: pairing.address, presented: nil, pin: nil)
+    }
+
+    // -- WKUIDelegate ---------------------------------------------------------------------------------
+
+    /// A link to a new window, or window.open, opens its page in this one; its navigation is then
+    /// decided like any other, so only the server's own pages open. A new window with nothing to
+    /// load opens nothing.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard navigationAction.targetFrame == nil, let scheme = navigationAction.request.url?.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { return nil }
+        webView.load(navigationAction.request)
+        return nil
+    }
+
+    // -- icons --------------------------------------------------------------------------------------
+
+    /// The server's own icons, fetched through the pinned key, drawn as templates the bar tints.
+    private func loadIcons() async {
+        let paths = Set(profile.buttons.map(\.icon).filter { $0.hasPrefix("/") })
+        for path in paths {
+            guard let answer = try? await PairingClient().request(pairing.address, pin: pairing.pin, path: path),
+                  answer.0 == 200, answer.1.count <= 64 * 1024, let image = UIImage(data: answer.1) else { continue }
+            icons[path] = image.withRenderingMode(.alwaysTemplate)
+        }
+    }
+}
+
+/// A web view the host keeps, shown where SwiftUI puts it.
+struct WebPage: UIViewRepresentable {
+    let view: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView {
+        view
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}

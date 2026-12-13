@@ -1,0 +1,266 @@
+import WebKit
+import XCTest
+@testable import Viewer
+
+/// The pages in WebKit: a page loads only through the pinned key, each pairing's cookies stay in its
+/// own web data store, forgetting a pairing removes its store, and the app says why when a pairing
+/// can't open. The pages load from the example servers the check starts (EXAMPLE_SERVERS).
+///
+/// References: docs/DESIGN.md, sections 1 and 2
+@MainActor
+final class WebPagesTests: XCTestCase {
+    /// Defaults of this test's own, removed when it ends.
+    private func freshDefaults() -> UserDefaults {
+        let suite = "viewer-pages-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private let page = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/"}]}"#
+    private let withCookie = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/"}], "features": {"device_cookie": {"name": "example_device", "paths": ["/"]}}}"#
+
+    private func pairing(_ address: ServerAddress, pin: String, profile: String) -> Pairing {
+        Pairing(id: UUID(), address: address, pin: pin, deviceId: "d", deviceName: "Example iPad",
+                profileJSON: Data(profile.utf8), storeId: UUID(), pairedAt: Date())
+    }
+
+    private func host(_ pairing: Pairing, token: String? = nil) throws -> PageHost {
+        PageHost(pairing: pairing, profile: try XCTUnwrap(pairing.profile), token: token, stopped: StoppedLog())
+    }
+
+    /// Wait, at most `seconds`, until `done` holds.
+    private func until(_ what: String, seconds: Double = 20, _ done: () async -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if await done() { return }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTFail("\(what), not within \(seconds) s")
+    }
+
+    /// The example server whose pages are loaded: its address and its key's pin.
+    private func exampleServer() throws -> (ServerAddress, String) {
+        let s = try ExampleServer.numbered(1)
+        return (s.address, s.pin)
+    }
+
+    private func cookies(_ storeId: UUID) async -> [HTTPCookie] {
+        await WKWebsiteDataStore(forIdentifier: storeId).httpCookieStore.allCookies()
+    }
+
+    // -- the pinned key ------------------------------------------------------------------------------
+
+    func testAPageLoadsThroughThePinnedKey() async throws {
+        let (address, pin) = try exampleServer()
+        let pages = try host(pairing(address, pin: pin, profile: page))
+        await pages.prepared()
+        try await until("the page loaded", seconds: 60) { pages.loaded.contains("main") }
+        XCTAssertTrue(pages.loaded.contains("main"),
+                      "ready \(pages.ready), opened \(pages.opened), said \(pages.words?.words ?? "nothing")")
+        XCTAssertNil(pages.words?.words)
+        pages.close()
+    }
+
+    func testAPageFromAnotherKeyIsRefusedAndSaid() async throws {
+        let (address, _) = try exampleServer()
+        let pages = try host(pairing(address, pin: String(repeating: "0", count: 64), profile: page))
+        await pages.prepared()
+        try await until("the other key said") { pages.words?.words.contains("another key") == true }
+        XCTAssertFalse(pages.loaded.contains("main"))
+        pages.close()
+    }
+
+    // -- the content rules ---------------------------------------------------------------------------
+
+    func testRulesWebKitRefusesOpenNoPageAndAreSaid() async throws {
+        let odd = pairing(ServerAddress(host: "ex\u{E4}mple.org", port: 8443), pin: "x", profile: page)
+        let pages = try host(odd)
+        await pages.prepared()
+        XCTAssertFalse(pages.ready)
+        XCTAssertTrue(pages.opened.isEmpty)
+        XCTAssertNotNil(pages.words?.words.range(of: "can't be shown"), pages.words?.words ?? "nothing said")
+    }
+
+    // -- the web data stores -------------------------------------------------------------------------
+
+    func testEachPairingsCookieStaysInItsOwnStoreAndForgettingRemovesIt() async throws {
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+        let model = AppModel(store: store, defaults: defaults, asks: false)
+        let a = try store.add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: String(repeating: "a", count: 64),
+                                      profile: withCookie), token: "EXAMPLE-token-a").pairing
+        let b = try store.add(pairing(ServerAddress(host: "127.0.0.2", port: 9), pin: String(repeating: "b", count: 64),
+                                      profile: withCookie), token: "EXAMPLE-token-b").pairing
+        model.open(a.id)
+        await model.openHost?.prepared()
+        let mine = await cookies(a.storeId).first { $0.name == "example_device" }
+        XCTAssertEqual(mine?.value, "EXAMPLE-token-a")
+        XCTAssertEqual(mine?.isHTTPOnly, true)
+        XCTAssertEqual(mine?.isSecure, true)
+        let theirs = await cookies(b.storeId)
+        XCTAssertNil(theirs.first { $0.value == "EXAMPLE-token-a" }, "another pairing's store holds this one's cookie")
+
+        let before = await AppModel.dataStoreIds()
+        XCTAssertTrue(before.contains(a.storeId))
+        model.forget(a.id)
+        XCTAssertNotEqual(model.openHost?.pairing.id, a.id)
+        try await until("the forgotten pairing's store removed", seconds: 30) {
+            !(await AppModel.dataStoreIds().contains(a.storeId))
+        }
+        try await until("the forgotten store taken off the list to remove") {
+            !(defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).contains(a.storeId.uuidString)
+        }
+        model.forget(b.id)
+        await model.settled()
+    }
+
+    // -- opening a pairing ---------------------------------------------------------------------------
+
+    func testANewProfileGivesANewHostThatIsPrepared() async throws {
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+        let model = AppModel(store: store, defaults: defaults, asks: false)
+        let a = try store.add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "a", profile: page), token: "EXAMPLE-a").pairing
+        model.open(a.id)
+        do {
+            let first = try XCTUnwrap(model.openHost)
+            await first.prepared()
+            XCTAssertTrue(first.ready)
+            store.update(a.id, profileJSON: Data(withCookie.utf8))
+            model.open(a.id)
+            let second = try XCTUnwrap(model.openHost)
+            XCTAssertFalse(first === second)
+            XCTAssertFalse(first.ready, "the old host's pages are taken down")
+            await second.prepared()
+            XCTAssertTrue(second.ready)
+            XCTAssertEqual(second.opened, ["main"])
+        }
+        model.forget(a.id)
+        await model.settled()
+    }
+
+    func testAnUnreadableProfileIsSaidOnceBesideThePairing() async throws {
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+        let model = AppModel(store: store, defaults: defaults, asks: false)
+        let broken = try store.add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "x", profile: "{ not json"),
+                                   token: "EXAMPLE-x").pairing
+        model.open(broken.id)
+        XCTAssertNil(model.openHost)
+        XCTAssertNil(store.current)
+        XCTAssertNil(model.words, "no alert that comes back")
+        XCTAssertNotNil(model.problems[broken.id]?.words.range(of: "can't be read"))
+        model.forget(broken.id)
+        XCTAssertTrue(store.pairings.isEmpty)
+        await model.settled()
+    }
+
+    func testAPairingWithNoTokenSaysSoWithPairAgain() throws {
+        let secrets = MemoryStore()
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: secrets)
+        let model = AppModel(store: store, defaults: defaults, asks: false)
+        let lost = try store.add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "x", profile: page),
+                                 token: "EXAMPLE-x").pairing
+        secrets.remove(lost.id.uuidString)
+        model.open(lost.id)
+        XCTAssertNil(model.openHost)
+        XCTAssertNotNil(model.problems[lost.id]?.words.range(of: "token"))
+        XCTAssertNotNil(model.problems[lost.id]?.fix?.range(of: "Pair again"))
+    }
+
+    // -- asking the server at each open --------------------------------------------------------------
+
+    func testAServerThatNoLongerKnowsTheDeviceClosesItWithPairAgain() async throws {
+        let s = try ExampleServer.numbered(1)
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+        let model = AppModel(store: store, defaults: defaults)
+        let gone = try store.add(pairing(s.address, pin: s.pin, profile: page), token: "EXAMPLE-a-token-it-never-gave").pairing
+        model.open(gone.id)
+        try await until("the server's refusal said beside the pairing") { model.problems[gone.id] != nil }
+        XCTAssertNil(model.openHost)
+        XCTAssertNil(store.current)
+        XCTAssertNotNil(model.problems[gone.id]?.words.range(of: "no longer knows this device"))
+        XCTAssertNotNil(model.problems[gone.id]?.fix?.range(of: "Pair again"))
+        model.forget(gone.id)
+        await model.settled()
+    }
+
+    func testPairingAgainWithAnotherKeyReplacesTheOldOneAndANewerProfileIsTaken() async throws {
+        let s = try ExampleServer.numbered(3)
+        let defaults = freshDefaults()
+        let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+        let model = AppModel(store: store, defaults: defaults)
+        let old = try store.add(pairing(s.address, pin: String(repeating: "0", count: 64), profile: page),
+                                token: "EXAMPLE-old").pairing
+
+        model.pairingSheet = true
+        let said = await model.pair(typed: s.address.shown, code: s.code)
+        XCTAssertNil(said?.words)
+        XCTAssertFalse(model.pairingSheet)
+        XCTAssertNil(model.words, "no alert while the pairing sheet goes away")
+        model.pairingSheetGone()
+        XCTAssertEqual(store.pairings.count, 1, "the old key's pairing is replaced, not kept beside")
+        let kept = try XCTUnwrap(store.pairings.first)
+        XCTAssertNotEqual(kept.id, old.id)
+        XCTAssertNotEqual(kept.storeId, old.storeId)
+        XCTAssertEqual(kept.pin, s.pin)
+        XCTAssertNotNil(model.words?.words.range(of: "another key"), model.words?.words ?? "nothing said")
+        XCTAssertNil(store.token(for: old.id))
+        model.words = nil
+
+        // The saved profile is older than the server's: opening asks, keeps the newer one, and makes
+        // its pages again.
+        store.update(kept.id, profileJSON: Data(page.utf8))
+        model.open(kept.id)
+        try await until("the server's newer profile taken") { model.openHost?.profile.name == "Example Server" }
+        XCTAssertEqual(store.pairing(kept.id)?.profile?.name, "Example Server")
+        do {
+            let host = try XCTUnwrap(model.openHost)
+            await host.prepared()
+            XCTAssertTrue(host.ready)
+            XCTAssertFalse(host.opened.isEmpty)
+        }
+        model.forget(kept.id)
+        await model.settled()
+    }
+
+    // -- the sheets and the start -------------------------------------------------------------------
+
+    func testPairWithAnotherServerFromSettingsComesOnceSettingsHasGone() {
+        let defaults = freshDefaults()
+        let model = AppModel(store: PairingStore(defaults: defaults, secrets: MemoryStore()), defaults: defaults, asks: false)
+        model.settingsSheet = true
+        model.pairAnother()
+        XCTAssertFalse(model.settingsSheet, "Settings goes first")
+        XCTAssertFalse(model.pairingSheet, "not while Settings is going away")
+        model.settingsGone()
+        XCTAssertTrue(model.pairingSheet)
+        model.pairingSheet = false
+        model.settingsGone()
+        XCTAssertFalse(model.pairingSheet, "only once")
+        model.pairAnother()
+        XCTAssertTrue(model.pairingSheet, "from anywhere else, at once")
+    }
+
+    func testALeftoverStoreDoesntHoldUpTheFirstOpen() async throws {
+        let defaults = freshDefaults()
+        let secrets = MemoryStore()
+        let only = try PairingStore(defaults: defaults, secrets: secrets)
+            .add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "x", profile: page), token: "EXAMPLE-x").pairing
+        let leftover = UUID()
+        var inUse: WKWebsiteDataStore? = WKWebsiteDataStore(forIdentifier: leftover)
+        _ = await inUse?.httpCookieStore.allCookies()
+        defaults.set([leftover.uuidString], forKey: AppModel.storesToRemoveKey)
+
+        let model = AppModel(store: PairingStore(defaults: defaults, secrets: secrets), defaults: defaults, asks: false)
+        try await until("the only pairing opened at the start", seconds: 3) { model.openHost?.pairing.id == only.id }
+        inUse = nil
+        model.forget(only.id)
+        await model.settled()
+        XCTAssertFalse((defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).contains(leftover.uuidString),
+                       "the leftover store is removed once it's no longer in use")
+    }
+}

@@ -1,0 +1,309 @@
+import Combine
+import SwiftUI
+import UIKit
+import WebKit
+
+/// The app's state: its pairings, the one open and its pages, why a pairing can't open, and what
+/// the app said last.
+///
+/// References: docs/DESIGN.md, section 1
+@MainActor
+final class AppModel: ObservableObject {
+    static let storesToRemoveKey = "viewer.storesToRemove"
+
+    let store: PairingStore
+    let stopped = StoppedLog()
+    let client: PairingClient
+    let finder = Finder()
+
+    /// The open pairing's pages, made and prepared when it's opened, and made again when its
+    /// profile changes.
+    @Published private(set) var openHost: PageHost?
+    /// Why a pairing can't open, said beside it in the list.
+    @Published private(set) var problems: [UUID: ViewerError] = [:]
+    @Published var words: ViewerError?
+    @Published var pairingSheet = false
+    @Published var settingsSheet = false
+
+    /// Said once the pairing sheet has gone: an alert isn't shown while a sheet is going away.
+    private var afterPairingSheet: ViewerError?
+    private var pairAfterSettings = false
+    /// Work started in the background: the start, and removing web data stores.
+    private var pending: [Task<Void, Never>] = []
+
+    private let defaults: UserDefaults
+    private let asks: Bool
+    private var watching: AnyCancellable?
+
+    /// - Parameter asks: ask the server what it knows of the device each time a pairing opens.
+    init(store: PairingStore = PairingStore(), defaults: UserDefaults = .standard,
+         client: PairingClient = PairingClient(), asks: Bool = true) {
+        self.store = store
+        self.defaults = defaults
+        self.client = client
+        self.asks = asks
+        watching = store.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        let first = store.current
+        store.current = nil
+        later {
+            if let first, self.openHost == nil { self.open(first) }
+            await self.removeLeftoverStores()
+        }
+    }
+
+    private func later(_ work: @escaping @MainActor () async -> Void) {
+        pending.append(Task { await work() })
+    }
+
+    /// Wait until the work started in the background is done.
+    func settled() async {
+        while !pending.isEmpty {
+            let tasks = pending
+            pending = []
+            for task in tasks {
+                await task.value
+            }
+        }
+    }
+
+    /// Open a pairing: its pages are made and prepared at once, and the server is asked what it
+    /// knows of this device and for its newer profile. A pairing that can't open stays in the list,
+    /// with why.
+    func open(_ id: UUID) {
+        open(id, asking: asks)
+    }
+
+    private func open(_ id: UUID, asking: Bool) {
+        guard let pairing = store.pairing(id) else { return }
+        problems[id] = nil
+        closeOpen()
+        guard let profile = pairing.profile else {
+            cannotOpen(id, .words("This pairing's saved profile can't be read.", fix: "Forget it, and pair again."))
+            return
+        }
+        guard let token = store.token(for: id) else {
+            cannotOpen(id, .words("This iPad doesn't hold this pairing's token, as after a backup restored to another iPad.",
+                                  fix: "Pair again, with the code the server shows."))
+            return
+        }
+        store.current = id
+        let host = PageHost(pairing: pairing, profile: profile, token: token, stopped: stopped)
+        openHost = host
+        host.start()
+        if asking {
+            ask(pairing, token: token)
+        }
+    }
+
+    /// Go back to the list of pairings.
+    func showList() {
+        closeOpen()
+        store.current = nil
+    }
+
+    private func cannotOpen(_ id: UUID, _ why: ViewerError) {
+        problems[id] = why
+        if openHost?.pairing.id == id || openHost == nil {
+            closeOpen()
+            store.current = nil
+        }
+    }
+
+    private func closeOpen() {
+        openHost?.close()
+        openHost = nil
+        settingsSheet = false
+    }
+
+    // -- the sheets ---------------------------------------------------------------------------------
+
+    /// Pair with another server. From Settings, Settings goes away first, then the pairing sheet comes.
+    func pairAnother() {
+        if settingsSheet {
+            pairAfterSettings = true
+            settingsSheet = false
+        } else {
+            pairingSheet = true
+        }
+    }
+
+    /// Settings has gone away.
+    func settingsGone() {
+        if pairAfterSettings {
+            pairAfterSettings = false
+            pairingSheet = true
+        }
+    }
+
+    /// The pairing sheet has gone away.
+    func pairingSheetGone() {
+        if let said = afterPairingSheet {
+            afterPairingSheet = nil
+            words = said
+        }
+    }
+
+    private func isOpen(_ pairing: Pairing) -> Bool {
+        openHost?.pairing.id == pairing.id
+    }
+
+    /// Ask the server what it knows of this device, then for its profile. A newer profile is kept
+    /// and its pages made again; a server that no longer knows the device closes the pairing, with
+    /// why. A server that can't be reached is said by the pages themselves.
+    private func ask(_ pairing: Pairing, token: String) {
+        Task {
+            do {
+                _ = try await client.me(pairing, token: token)
+                let json = try await client.profile(pairing, token: token)
+                // Compared as profiles: the same profile can be written with its keys in another order.
+                if try Profile.decode(json) != pairing.profile {
+                    store.update(pairing.id, profileJSON: json)
+                    if isOpen(pairing) { open(pairing.id, asking: false) }
+                }
+            } catch let e as ViewerError where e.unpaired {
+                cannotOpen(pairing.id, .words("\(pairing.name) no longer knows this device: \(e.words)",
+                                              fix: "Pair again, with the code the server shows."))
+            } catch let e as ViewerError {
+                if case .refused = e, isOpen(pairing) {
+                    words = .words("\(pairing.name): \(e.words)", fix: e.fix)
+                }
+            } catch {}
+        }
+    }
+
+    /// Pair with a server by its name (or name:port) and the code its screen shows. A name that a
+    /// Bonjour advertisement names takes its address and port.
+    func pair(typed: String, code: String) async -> ViewerError? {
+        guard let digits = PairingCode.digits(code) else {
+            return .words("Type the 6-digit code the server shows beside its name.", fix: nil)
+        }
+        let address: ServerAddress
+        if let found = finder.address(for: typed) {
+            address = found
+        } else {
+            switch ServerAddress.parse(typed) {
+            case let .success(a): address = a
+            case let .failure(e): return e
+            }
+        }
+        do {
+            let (pairing, token) = try await client.pair(address, code: digits, deviceName: UIDevice.current.name)
+            return keep(pairing, token: token)
+        } catch let e as ViewerError {
+            return e
+        } catch {
+            return .words(error.localizedDescription, fix: nil)
+        }
+    }
+
+    /// Keep a pairing that's proven, open it, and say so when it took the place of another key.
+    func keep(_ pairing: Pairing, token: String) -> ViewerError? {
+        let kept: PairingStore.Kept
+        do {
+            kept = try store.add(pairing, token: token)
+        } catch let e as ViewerError {
+            return e
+        } catch {
+            return .words(error.localizedDescription, fix: nil)
+        }
+        for replaced in kept.replaced where replaced.storeId != kept.pairing.storeId {
+            if openHost?.pairing.id == replaced.id { closeOpen() }
+            problems[replaced.id] = nil
+            markForRemoval(replaced.storeId)
+            later { await self.removeStore(replaced.storeId, ruleIdentifier: Origin.ruleIdentifier(replaced)) }
+        }
+        let fromSheet = pairingSheet
+        pairingSheet = false
+        open(kept.pairing.id)
+        if kept.keyChanged {
+            let said = ViewerError.words("\(kept.pairing.name) presents another key than when it was paired, and "
+                                         + "this pairing took the old one's place.",
+                                         fix: "If you didn't expect the server to change, forget this pairing.")
+            if fromSheet { afterPairingSheet = said } else { words = said }
+        }
+        return nil
+    }
+
+    /// Forget a pairing: its pages are taken down, then its token, its record, its content rules
+    /// and its web data store go.
+    func forget(_ id: UUID) {
+        guard let pairing = store.pairing(id) else { return }
+        if openHost?.pairing.id == id {
+            closeOpen()
+        }
+        problems[id] = nil
+        store.forget(id)
+        markForRemoval(pairing.storeId)
+        later {
+            await self.removeStore(pairing.storeId, ruleIdentifier: Origin.ruleIdentifier(pairing))
+        }
+        if openHost == nil, let left = store.current {
+            open(left)
+        }
+    }
+
+    // -- web data stores to remove ------------------------------------------------------------------
+
+    /// Remove a web data store, and its content rules. WebKit refuses while the store is still in
+    /// use, so it's tried again for a few seconds. One that can't be removed is kept on a list, tried
+    /// again at the next start, and said in words.
+    func removeStore(_ storeId: UUID, ruleIdentifier: String) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            WKContentRuleListStore.default().removeContentRuleList(forIdentifier: ruleIdentifier) { _ in
+                done.resume()
+            }
+        }
+        markForRemoval(storeId)
+        for attempt in 0..<8 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+            }
+            if await AppModel.removeDataStore(storeId) {
+                unmark(storeId)
+                return
+            }
+            if !(await AppModel.dataStoreIds().contains(storeId)) {
+                unmark(storeId)
+                return
+            }
+        }
+        words = .words("A forgotten pairing's cookies and page data couldn't be removed from this iPad yet.",
+                       fix: "The app tries again the next time it starts.")
+    }
+
+    private func removeLeftoverStores() async {
+        let ids = defaults.stringArray(forKey: AppModel.storesToRemoveKey)?.compactMap(UUID.init(uuidString:)) ?? []
+        for storeId in ids {
+            await removeStore(storeId, ruleIdentifier: "viewer-\(storeId.uuidString)")
+        }
+    }
+
+    private func markForRemoval(_ storeId: UUID) {
+        var ids = defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []
+        if !ids.contains(storeId.uuidString) {
+            ids.append(storeId.uuidString)
+            defaults.set(ids, forKey: AppModel.storesToRemoveKey)
+        }
+    }
+
+    private func unmark(_ storeId: UUID) {
+        let ids = (defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).filter { $0 != storeId.uuidString }
+        defaults.set(ids, forKey: AppModel.storesToRemoveKey)
+    }
+
+    static func removeDataStore(_ storeId: UUID) async -> Bool {
+        await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+            WKWebsiteDataStore.remove(forIdentifier: storeId) { error in
+                done.resume(returning: error == nil)
+            }
+        }
+    }
+
+    static func dataStoreIds() async -> [UUID] {
+        await withCheckedContinuation { (done: CheckedContinuation<[UUID], Never>) in
+            WKWebsiteDataStore.fetchAllDataStoreIdentifiers { ids in
+                done.resume(returning: ids)
+            }
+        }
+    }
+}

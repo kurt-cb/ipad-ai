@@ -1,0 +1,193 @@
+import Foundation
+
+/// A server's profile, version 1: the buttons on the app's bar and the features it turns on.
+///
+/// It's read tolerantly: a field, a button kind or a feature the app doesn't know is left out.
+/// `problems()` says what makes a profile one the app can't use, in words.
+///
+/// References: docs/DESIGN.md, section 2; schema/profile.schema.json
+struct Profile: Decodable, Equatable {
+    static let version = 1
+    static let maxButtons = 8
+
+    let viewer: Int
+    let minApp: String?
+    let name: String
+    let icon: String?
+    let theme: Theme?
+    let buttons: [Button]
+    let features: Features
+    /// The buttons the profile listed, the ones left out included.
+    let listed: Int
+
+    struct Theme: Decodable, Equatable {
+        var bar: String?
+        var text: String?
+        var accent: String?
+    }
+
+    struct Button: Equatable, Identifiable {
+        enum Keep: String { case alive, under }
+
+        enum Kind: Equatable {
+            case page(path: String, keep: Keep, start: Bool)
+            case talk(target: String, hold: Bool)
+            case action(confirm: String?)
+        }
+
+        let id: String
+        let label: String
+        let icon: String
+        let kind: Kind
+
+        var path: String? {
+            if case let .page(path, _, _) = kind { return path }
+            return nil
+        }
+    }
+
+    struct Features: Decodable, Equatable {
+        struct Channel: Decodable, Equatable { var path: String; var waitS: Int? }
+        struct DeviceCookie: Decodable, Equatable { var name: String; var paths: [String] }
+        struct Mic: Decodable, Equatable { var modes: [String]?; var start: String? }
+        struct AtPath: Decodable, Equatable { var path: String }
+        struct Voice: Decodable, Equatable { var background: Bool? }
+        struct Capture: Decodable, Equatable { var upload: String; var maxMb: Int? }
+        struct Screenshot: Decodable, Equatable { var reportPath: String? }
+        struct Bridge: Decodable, Equatable { var alias: String? }
+        struct Finder: Decodable, Equatable { var addresses: String? }
+
+        var channel: Channel?
+        var deviceCookie: DeviceCookie?
+        var mic: Mic?
+        var talk: AtPath?
+        var voice: Voice?
+        var capture: Capture?
+        var screenshot: Screenshot?
+        var bridge: Bridge?
+        var blockedLog: AtPath?
+        var finder: Finder?
+        var update: AtPath?
+
+        /// Every path the features name.
+        var paths: [String] {
+            [channel?.path, talk?.path, capture?.upload, screenshot?.reportPath, blockedLog?.path,
+             finder?.addresses, update?.path].compactMap { $0 } + (deviceCookie?.paths ?? [])
+        }
+    }
+
+    /// A button as listed, before the app knows whether it can use it.
+    private struct Listed: Decodable {
+        var id: String?
+        var kind: String?
+        var label: String?
+        var icon: String?
+        var path: String?
+        var keep: String?
+        var start: Bool?
+        var target: String?
+        var hold: Bool?
+        var confirm: String?
+
+        var button: Button? {
+            guard let id, let label, let icon else { return nil }
+            switch kind {
+            case "page":
+                guard let path else { return nil }
+                let keep = keep.flatMap(Button.Keep.init(rawValue:)) ?? .alive
+                return Button(id: id, label: label, icon: icon,
+                              kind: .page(path: path, keep: keep, start: start ?? false))
+            case "talk":
+                guard let target else { return nil }
+                return Button(id: id, label: label, icon: icon, kind: .talk(target: target, hold: hold ?? true))
+            case "action":
+                return Button(id: id, label: label, icon: icon, kind: .action(confirm: confirm))
+            default:
+                return nil
+            }
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case viewer, minApp, name, icon, theme, buttons, features
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        viewer = try c.decode(Int.self, forKey: .viewer)
+        minApp = try c.decodeIfPresent(String.self, forKey: .minApp)
+        name = try c.decode(String.self, forKey: .name)
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        theme = try? c.decodeIfPresent(Theme.self, forKey: .theme)
+        let listedButtons = try c.decode([Listed].self, forKey: .buttons)
+        listed = listedButtons.count
+        buttons = listedButtons.compactMap(\.button)
+        features = try c.decodeIfPresent(Features.self, forKey: .features) ?? Features()
+    }
+
+    static func decode(_ data: Data) throws -> Profile {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Profile.self, from: data)
+    }
+
+    var pages: [Button] {
+        buttons.filter { $0.path != nil }
+    }
+
+    /// The page the app opens on: the one marked `start`, else the first.
+    var startPage: Button? {
+        pages.first { if case let .page(_, _, start) = $0.kind { return start }; return false } ?? pages.first
+    }
+
+    /// What makes this profile one the app can't use, each in words. None when it can.
+    func problems() -> [String] {
+        guard viewer == Profile.version else {
+            return ["This server's profile is version \(viewer), and this app reads version \(Profile.version)."]
+        }
+        var out: [String] = []
+        if listed > Profile.maxButtons {
+            out.append("The profile lists \(listed) buttons, and the bar holds \(Profile.maxButtons).")
+        }
+        let ids = buttons.map(\.id)
+        if Set(ids).count != ids.count {
+            out.append("Two buttons share an id.")
+        }
+        var paths = features.paths
+        var under = 0, starts = 0, pages = 0, talks = 0
+        for button in buttons {
+            if button.icon.hasPrefix("/") { paths.append(button.icon) }
+            switch button.kind {
+            case let .page(path, keep, start):
+                pages += 1
+                paths.append(path)
+                if keep == .under { under += 1 }
+                if start { starts += 1 }
+            case .talk:
+                talks += 1
+            case .action:
+                break
+            }
+        }
+        if let icon, icon.hasPrefix("/") { paths.append(icon) }
+        if under > 1 { out.append("More than one button runs under the others.") }
+        if starts > 1 { out.append("More than one button says the app starts on it.") }
+        if pages == 0 { out.append("No button shows a page.") }
+        if talks > 0 && features.talk == nil { out.append("A talk button has nowhere to send the voice.") }
+        for path in paths where !Profile.isServerPath(path) {
+            out.append("\(path) isn't a path on the server.")
+        }
+        return out
+    }
+
+    /// Whether a path stays on the paired server: from its root, printable ASCII with no space or
+    /// backslash, and never another host.
+    static func isServerPath(_ path: String) -> Bool {
+        let bytes = Array(path.utf8)
+        guard (1...2048).contains(bytes.count), bytes[0] == UInt8(ascii: "/") else { return false }
+        if bytes.count > 1, bytes[1] == UInt8(ascii: "/") || bytes[1] == UInt8(ascii: "\\") {
+            return false
+        }
+        return bytes.allSatisfy { (0x21...0x7E).contains($0) && $0 != UInt8(ascii: "\\") }
+    }
+}

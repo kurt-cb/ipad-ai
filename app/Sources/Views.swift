@@ -1,0 +1,400 @@
+import SwiftUI
+import UIKit
+import VisionKit
+import WebKit
+
+/// What the app shows: the pairing screen when it holds none, the chooser when it holds several
+/// and none is open, else the open pairing's pages.
+struct RootView: View {
+    @StateObject private var model = AppModel()
+
+    private var store: PairingStore { model.store }
+
+    var body: some View {
+        Group {
+            if store.pairings.isEmpty {
+                PairView(model: model, finder: model.finder)
+            } else if let host = model.openHost {
+                ServerView(model: model, host: host)
+                    .id(ObjectIdentifier(host))
+            } else {
+                ChooserView(model: model, store: model.store)
+            }
+        }
+        .sheet(isPresented: $model.pairingSheet, onDismiss: { model.pairingSheetGone() }) {
+            PairView(model: model, finder: model.finder)
+        }
+        .alert(model.words?.words ?? "", isPresented: Binding(get: { model.words != nil }, set: { if !$0 { model.words = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.words?.fix ?? "")
+        }
+    }
+}
+
+/// The pairings this app holds, to choose one.
+struct ChooserView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var store: PairingStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Open a server") {
+                    ForEach(store.pairings) { pairing in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                model.open(pairing.id)
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(pairing.name).font(.headline)
+                                    Text(pairing.address.shown).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityIdentifier("open-\(pairing.address.shown)")
+                            if let problem = model.problems[pairing.id] {
+                                Text(problem.words).font(.callout).foregroundStyle(.red)
+                                if let fix = problem.fix { Text(fix).font(.callout) }
+                                HStack {
+                                    Button("Pair again") { model.pairingSheet = true }
+                                    Button("Forget", role: .destructive) { model.forget(pairing.id) }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .swipeActions {
+                            Button("Forget", role: .destructive) { model.forget(pairing.id) }
+                        }
+                    }
+                }
+                Section {
+                    Button("Pair with another server") { model.pairingSheet = true }
+                }
+            }
+            .navigationTitle("Servers")
+        }
+    }
+}
+
+/// Pairing: the server's name and the code its screen shows, typed or scanned.
+struct PairView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var finder: Finder
+    @State private var name = ""
+    @State private var code = ""
+    @State private var busy = false
+    @State private var said: ViewerError?
+    @State private var scanning = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("The server's name, as its screen shows it", text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .accessibilityIdentifier("pair-name")
+                    TextField("The 6-digit code beside it", text: $code)
+                        .keyboardType(.numberPad)
+                        .accessibilityIdentifier("pair-code")
+                } footer: {
+                    Text("The server's screen shows its name and a code. Type both, or scan them.")
+                }
+                if finder.localNetworkRefused {
+                    Section {
+                        Text("This app isn't allowed to reach devices on your network, so it can't reach a server here.")
+                            .foregroundStyle(.red)
+                        Button("Allow it in Settings, under Privacy & Security, Local Network") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                    }
+                } else if !finder.found.isEmpty {
+                    Section("Found on this network") {
+                        ForEach(finder.found) { server in
+                            Button {
+                                if let address = server.address { name = address.shown }
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(server.name)
+                                    Text(server.address?.shown ?? "finding its address…")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(server.address == nil)
+                        }
+                    }
+                }
+                if let said {
+                    Section {
+                        Text(said.words).foregroundStyle(.red)
+                        if let fix = said.fix { Text(fix) }
+                    }
+                }
+                Section {
+                    Button(busy ? "Pairing…" : "Pair") {
+                        busy = true
+                        Task {
+                            said = await model.pair(typed: name, code: code)
+                            busy = false
+                        }
+                    }
+                    .disabled(busy || name.isEmpty || code.isEmpty)
+                    .accessibilityIdentifier("pair")
+                    if Scanner.supported {
+                        Button("Scan the server's code") {
+                            if Scanner.available {
+                                scanning = true
+                            } else {
+                                said = .words("The camera isn't available to this app.",
+                                              fix: "Allow it in Settings, under Privacy & Security, Camera, or type the name and code.")
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Pair with a server")
+            .onAppear { finder.start() }
+            .onDisappear { finder.stop() }
+            .sheet(isPresented: $scanning) {
+                Scanner { result in
+                    scanning = false
+                    switch result {
+                    case let .success(text):
+                        if let found = ServerAddress.parseCode(text) {
+                            name = found.0.shown
+                            code = found.1
+                        } else {
+                            said = .words("That code isn't a server's: it should be its name and 6 digits.", fix: nil)
+                        }
+                    case let .failure(e):
+                        said = e
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The camera, reading a QR's text, or why it couldn't.
+struct Scanner: UIViewControllerRepresentable {
+    let found: (Result<String, ViewerError>) -> Void
+
+    @MainActor static var supported: Bool {
+        DataScannerViewController.isSupported
+    }
+
+    @MainActor static var available: Bool {
+        DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+    }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                                                qualityLevel: .balanced, isHighlightingEnabled: true)
+        scanner.delegate = context.coordinator
+        do {
+            try scanner.startScanning()
+        } catch {
+            let found = self.found
+            DispatchQueue.main.async {
+                found(.failure(.words("The camera couldn't start: \(error.localizedDescription)",
+                                      fix: "Type the name and code instead.")))
+            }
+        }
+        return scanner
+    }
+
+    func updateUIViewController(_ controller: DataScannerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(found: found)
+    }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let found: (Result<String, ViewerError>) -> Void
+        private var done = false
+
+        init(found: @escaping (Result<String, ViewerError>) -> Void) {
+            self.found = found
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
+                         allItems: [RecognizedItem]) {
+            for item in addedItems {
+                if case let .barcode(code) = item, let text = code.payloadStringValue, !done {
+                    done = true
+                    found(.success(text))
+                }
+            }
+        }
+    }
+}
+
+/// One pairing open: its pages, kept alive, and the bar of its buttons.
+struct ServerView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var host: PageHost
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                ForEach(host.opened, id: \.self) { id in
+                    if let view = host.view(id) {
+                        WebPage(view: view)
+                            .opacity(id == host.shown ? 1 : 0)
+                            .allowsHitTesting(id == host.shown)
+                    }
+                }
+            }
+            bar
+        }
+        .sheet(isPresented: $model.settingsSheet, onDismiss: { model.settingsGone() }) {
+            SettingsView(model: model, store: model.store, stopped: model.stopped)
+        }
+        .alert(host.words?.words ?? "", isPresented: Binding(get: { host.words != nil }, set: { if !$0 { host.words = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(host.words?.fix ?? "")
+        }
+    }
+
+    private var tint: Color { Color(hex: host.profile.theme?.text) ?? .primary }
+    private var accent: Color { Color(hex: host.profile.theme?.accent) ?? .accentColor }
+
+    private var bar: some View {
+        HStack(spacing: 4) {
+            ForEach(host.profile.pages) { button in
+                Button {
+                    host.show(button.id)
+                } label: {
+                    VStack(spacing: 2) {
+                        icon(button.icon)
+                        Text(button.label).font(.caption)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(button.id == host.shown ? accent : tint)
+                }
+                .accessibilityIdentifier("button-\(button.id)")
+            }
+            if model.store.pairings.count > 1 {
+                Button {
+                    model.showList()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "arrow.left.arrow.right")
+                        Text("Switch").font(.caption)
+                    }
+                    .frame(minWidth: 64, minHeight: 44)
+                    .foregroundStyle(tint)
+                }
+                .accessibilityIdentifier("switch")
+            }
+            Button {
+                model.settingsSheet = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "gearshape")
+                    Text("Settings").font(.caption)
+                }
+                .frame(minWidth: 64, minHeight: 44)
+                .foregroundStyle(tint)
+            }
+            .accessibilityIdentifier("settings")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(hex: host.profile.theme?.bar) ?? Color(.secondarySystemBackground))
+    }
+
+    @ViewBuilder
+    private func icon(_ name: String) -> some View {
+        if let image = host.icons[name] {
+            Image(uiImage: image).resizable().scaledToFit().frame(width: 24, height: 24)
+        } else {
+            Image(systemName: Icons.symbol(name)).frame(width: 24, height: 24)
+        }
+    }
+}
+
+/// The app's own icons, by the profile's names, as system symbols.
+enum Icons {
+    static let symbols: [String: String] = [
+        "home": "house", "chart": "map", "plan": "point.topleft.down.to.point.bottomright.curvepath",
+        "instruments": "gauge.with.dots.needle.33percent", "photos": "photo.on.rectangle", "camera": "camera",
+        "setup": "gearshape", "help": "questionmark.circle", "robot": "person.crop.square", "chat": "bubble.left",
+        "document": "doc.text", "list": "list.bullet", "map": "map", "person": "person", "info": "info.circle",
+        "power": "power",
+    ]
+
+    static func symbol(_ name: String) -> String {
+        symbols[name] ?? "square"
+    }
+}
+
+/// Settings: the pairings, to forget one, and the addresses the app stopped.
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var store: PairingStore
+    @ObservedObject var stopped: StoppedLog
+    @Environment(\.dismiss) private var dismiss
+    @State private var forgetting: Pairing?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Servers this app is paired with") {
+                    ForEach(store.pairings) { pairing in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(pairing.name)
+                                Text("\(pairing.address.shown), as \(pairing.deviceName)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Forget", role: .destructive) { forgetting = pairing }
+                        }
+                    }
+                    Button("Pair with another server") {
+                        model.pairAnother()
+                    }
+                }
+                Section("Addresses stopped") {
+                    if stopped.entries.isEmpty {
+                        Text("None. A page that tries to go to another server is stopped, and listed here.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(stopped.entries) { entry in
+                        VStack(alignment: .leading) {
+                            Text(entry.url).font(.callout)
+                            Text("\(entry.server), \(entry.button): \(entry.reason)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("Version") {
+                    Text((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?")
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar { Button("Done") { dismiss() } }
+            .confirmationDialog("Forget \(forgetting?.name ?? "")?", isPresented: Binding(
+                get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), titleVisibility: .visible) {
+                Button("Forget it", role: .destructive) {
+                    if let pairing = forgetting { model.forget(pairing.id) }
+                    forgetting = nil
+                }
+            } message: {
+                Text("Its key, its token and its pages' data go from this iPad. Pairing again needs a new code from the server.")
+            }
+        }
+    }
+}
+
+extension Color {
+    /// A colour from `#RRGGBB`, or nil.
+    init?(hex: String?) {
+        guard let hex, hex.count == 7, hex.hasPrefix("#"), let v = UInt32(hex.dropFirst(), radix: 16) else { return nil }
+        self.init(red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+    }
+}

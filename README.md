@@ -7,10 +7,10 @@ may use. Any server that speaks the same pairing can make the app its own.
 The app can hold several pairings. It asks which one to open when it starts, and a switch button
 moves to another paired server at any time.
 
-Status: the design is approved as version 1, in [docs/DESIGN.md](docs/DESIGN.md), and the app
-isn't built yet. The example server below speaks the design's contract. The licence is the Apache
-License 2.0 ([LICENSE](LICENSE)). The store name and the platforms are the owner's choices, still
-open.
+Status: the design is approved as version 1, in [docs/DESIGN.md](docs/DESIGN.md). The app's first
+version is built, for the iPad, as scratchpad-ai: [app/README.md](app/README.md) says what it does,
+and what isn't built yet. The example server below speaks the design's contract. The licence is the
+Apache License 2.0 ([LICENSE](LICENSE)).
 
 ## The example server
 

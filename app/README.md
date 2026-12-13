@@ -1,0 +1,87 @@
+# The iPad app
+
+scratchpad-ai, the app of [docs/DESIGN.md](../docs/DESIGN.md), in Swift and SwiftUI with WKWebView,
+for iPadOS 17 and later. Its Xcode project is made from `project.yml` by XcodeGen, so no Mac is
+needed to change it.
+- The bundle id is `io.github.kurt-cb.viewer`.
+- The contract keeps "viewer" as its own name: in its paths, its Bonjour type, its page bridge and
+  its schemas.
+
+## What this first build does
+
+- **Pairs** with a server by its name, or `name:port`, and the 6-digit code its screen shows, typed
+  or scanned from its QR code.
+  - The server's key is read with a TLS handshake alone, and from then on every request goes only
+    to that key: the app's own, through URLSession, and the pages', through WKWebView.
+  - A name that a Bonjour advertisement names takes the host name and port it advertises; any other
+    name with no port takes 443. The pairing screen lists the servers it finds.
+  - A found server is paired by its host name, such as `server.local`, never by an address of one
+    network link alone. An address with a zone is refused when typed.
+  - Pairing again with a server keeps one pairing for it. With the same key, its pages' data
+    stays. With another key at the same address, the old pairing goes whole, and the app says the
+    key changed.
+- **Holds several pairings.**
+  - With one, it opens at once; with several, it asks which.
+  - A switch button on the bar goes back to the list.
+  - Each pairing keeps its token in the Keychain and its pages' cookies and storage in a web data
+    store of its own.
+  - Forgetting one takes its pages down, then removes its store and its content rules. A store
+    WebKit won't remove yet is tried again at the next start, and the app says so.
+- **Asks the server at each open** what it knows of this device, then for its profile. A newer
+  profile makes the pages again. A server that no longer knows the device closes the pairing, and
+  the list says why, with "Pair again" and "Forget". So does a pairing whose saved profile can't be
+  read, or whose token this iPad doesn't hold, as after a backup restored to another iPad.
+- **Shows the profile's page buttons as pages,** each kept loaded once it has been shown, and the
+  one marked `under` from the start. The server's own icons are fetched through the key and tinted.
+  A link to a new window opens in the same page.
+- **Settings:** the pairings, to forget one, and the addresses stopped.
+- **Says in words** every refusal a server gives, and every address it stops a page going to.
+  - A sub-resource from another server is blocked by a WebKit content rule, which can't report it,
+    so it isn't recorded. The server's own, over https or wss, and `about:`, `blob:` and `data:`
+    pass.
+  - If WebKit can't compile those rules, no page opens, and the app says why.
+
+**Not yet:** the agent channel, the talk path, the voice, photos asked for, and looking for a
+paired server by Bonjour again when its address changes.
+
+**Its icon** is the chat bubble from GNOME's Icon Development Kit, which is CC0 (see
+[example/README.md](../example/README.md)), drawn white on blue at 1024 pixels.
+
+## Building and testing
+
+Every push is built by `.github/workflows/check.yml` on GitHub's macOS runner:
+- the app archived for iPad with no signing;
+- its tests on an iPad simulator, pairing with four example servers that `tools/serve-examples.py`
+  starts on the runner, and loading their pages through the pinned key.
+  - The check sets `VIEWER_CHECK=1`, so a test that would skip for want of a server or the
+    Keychain fails instead, and the check fails if any test skips.
+
+XcodeGen there is a pinned release, checked against its sha256.
+
+On a Mac, with XcodeGen installed:
+
+    cd app && xcodegen generate && open Viewer.xcodeproj
+
+A push to main, or a tag, also signs the app and sends it to TestFlight, once the simulator's tests
+pass (the `testflight` job):
+- It reads five secrets that the repository's owner sets: `IOS_DIST_P12` (the distribution
+  certificate and key, as base64), `IOS_DIST_P12_PASSWORD`, `ASC_KEY_P8`, `ASC_KEY_ID` and
+  `ASC_ISSUER_ID` (an App Store Connect API key).
+- The certificate goes into a keychain of the job's own, removed at its end. Nothing secret is
+  written to the log or kept.
+- The archive is signed by Xcode's automatic signing with the API key, which makes the
+  certificates and profiles it needs, so the key needs the Admin role.
+- The build number is the run's number and its attempt, as `41.1`, so it rises with every run and
+  every re-run.
+- The app's record in App Store Connect is the owner's to make, once. Without it the upload
+  fails, and the check says so in words. It also says in words when a build number is used, an
+  agreement waits, the key is refused, or no certificate or profile can be found.
+- A branch or a pull request never signs anything. Its check archives the app unsigned, and checks
+  the archive is the one TestFlight would get: its bundle id, name, build number, icon and export
+  options.
+
+For the tests that pair, start example servers first, and pass them to the tests:
+
+    python3 tools/serve-examples.py 4      # prints port:code:pin,…
+    TEST_RUNNER_EXAMPLE_SERVERS=<that line> xcodebuild test -project app/Viewer.xcodeproj \
+        -scheme Viewer -destination 'platform=iOS Simulator,name=<an iPad>'

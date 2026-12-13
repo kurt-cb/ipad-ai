@@ -173,7 +173,8 @@ class Devices:
 class Code:
     """The pairing code on the server's screen: good once, for 5 minutes, and ended by 5 wrong tries."""
 
-    def __init__(self):
+    def __init__(self, life_s: float = CODE_LIFE_S):
+        self.life_s = life_s
         self._lock = threading.Lock()
         self._code: str | None = None
         self._until = 0.0
@@ -182,7 +183,7 @@ class Code:
     def new(self) -> str:
         with self._lock:
             self._code = f"{secrets.randbelow(10 ** 6):06d}"
-            self._until = time.monotonic() + CODE_LIFE_S
+            self._until = time.monotonic() + self.life_s
             self._wrong = 0
             return self._code
 
@@ -234,7 +235,8 @@ class ExampleServer:
     """The server: start() it, show() a page or say() a line on a paired device, stop() it."""
 
     def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
-                 state: Path | None = None, voice=None, ears=None, wait_s: int = 25):
+                 state: Path | None = None, voice=None, ears=None, wait_s: int = 25,
+                 code_life_s: float = CODE_LIFE_S):
         self.name = name
         self.listen = listen
         self.wanted_port = port
@@ -244,7 +246,7 @@ class ExampleServer:
         self.wait_s = wait_s
         self.profile = make_profile(wait_s)
         self.epoch = secrets.token_hex(4)
-        self.code = Code()
+        self.code = Code(code_life_s)
         self.devices: Devices | None = None
         self.pin = ""
         self.port = 0

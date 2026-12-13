@@ -1,6 +1,7 @@
 # The design
 
-**Version 1, approved at the owner's review on 2026-12-13.** None of the app is built yet.
+**Version 1, approved at the owner's review on 2026-12-13.** The app's first version is built, for
+the iPad: [app/README.md](../app/README.md) says what it does, and what isn't built yet.
 
 The schemas in [`schema/`](../schema) are this design's exact text, and their examples use only
 made-up servers. This document says what they mean and why.
@@ -41,7 +42,9 @@ made-up servers. This document says what they mean and why.
   - Each pairing's pages run in a web data store of their own, made with the identifier the pairing
     is given (WebKit's `WKWebsiteDataStore(forIdentifier:)`). Its cookies and web storage stay
     there, and last from one start to the next.
-  - Forgetting a pairing removes its store (`WKWebsiteDataStore.remove(forIdentifier:)`).
+  - Forgetting a pairing takes its pages down, then removes its store
+    (`WKWebsiteDataStore.remove(forIdentifier:)`). WebKit refuses while the store is still in use,
+    so the app tries again, at the next start if it must, and says so.
   - The token is kept in the Keychain, never in a page's storage.
   - Before iPadOS 17 there's only one lasting store, shared by every page, so that's the oldest
     system the app supports (below).
@@ -67,6 +70,9 @@ well-known paths, the page bridge's name and the schemas' `$id`, and changes the
     a leading `//`, a backslash and a space.
   - Every request the app makes goes through the key it pinned at pairing.
   - A page that tries to go elsewhere is stopped, and the app says where it tried to go and why.
+  - A sub-resource from another server is blocked without being recorded. The server's own, over
+    https or wss, and what stays in the page (`about:`, `blob:`, `data:`) pass. Only a page's
+    navigation is stopped and said.
 - **The person stays in charge.**
   - No command turns on the mic or takes a photo. A photo is asked for, and the person takes it or
     cancels.
@@ -82,12 +88,16 @@ well-known paths, the page bridge's name and the schemas' `$id`, and changes the
 **Finding it.**
 - **Bonjour.** A server advertises `_viewer._tcp` on its network.
   - The instance name is the server's name, and the port is its TLS port.
+  - The app pairs a found server by the host name its advertisement names, such as `server.local`,
+    never by an address: an IPv6 address may belong to one network link alone, which a URL can't
+    carry. An address is used only when it's IPv4 or a global IPv6 one.
   - The TXT record is `v=1`, and `key=` with the first 16 hex digits of its key's hash, as a hint.
     The handshake decides, never the hint.
   - The pairing screen lists the servers it finds, to tap. A paired app looks there again when its
     server's address changes.
-- **Typed:** the server's name, or `name:port`. A typed port is used. Without one, the app uses the
-  port Bonjour advertises for that name, and if it has none, 443.
+- **Typed:** the server's name, or `name:port`. A typed port is used. A name that a Bonjour
+  advertisement names, as its instance name or its host, takes that advertisement's host name and
+  port. Any other name with no port uses 443.
 - **Scanned:** a QR code of `<name>[:port] <6 digits>`, the same as typing them.
 - **Bonjour only where the server can advertise.** A server that can't, a small one written with a
   language's standard library alone, is typed as `name:port` or scanned.
@@ -132,6 +142,9 @@ choice.
   again".
 - Pairing again replaces the old pairing only once the new one has proved its key and its code.
   Until then the old one stands.
+  - With the same key, at the same address or a new one, the pairing keeps its web data store.
+  - With another key at the same address, the old pairing goes whole, its store with it, and the
+    app says the server's key changed.
 
 **The token:**
 - It goes as `Authorization: Bearer` on the app's own requests.
