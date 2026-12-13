@@ -10,4 +10,5 @@
   is designed and kept in that server's own repository, not here.
 - No secret is ever committed: no keys, tokens, passwords or signing material. Signing material
   lives only in the build service's secrets.
-- The design is [docs/DESIGN.md](docs/DESIGN.md). It's for the owner's review before any code.
+- The design is [docs/DESIGN.md](docs/DESIGN.md), version 1, approved at the owner's review on
+  2026-12-13. Code follows it, and a change to the contract changes it first.
