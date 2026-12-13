@@ -119,7 +119,7 @@ struct PairView: View {
                             } label: {
                                 VStack(alignment: .leading) {
                                     Text(server.name)
-                                    Text(server.address?.shown ?? "finding its address…")
+                                    Text(server.address?.shown ?? server.unusable ?? "finding its address…")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }

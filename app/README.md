@@ -16,7 +16,8 @@ needed to change it.
   - A name that a Bonjour advertisement names takes the host name and port it advertises; any other
     name with no port takes 443. The pairing screen lists the servers it finds.
   - A found server is paired by its host name, such as `server.local`, never by an address of one
-    network link alone. An address with a zone is refused when typed.
+    network link alone. An address with a zone is refused when typed. A server whose advertisement
+    names a host the app can't pair by is listed with why.
   - Pairing again with a server keeps one pairing for it. With the same key, its pages' data
     stays. With another key at the same address, the old pairing goes whole, and the app says the
     key changed.
@@ -41,8 +42,11 @@ needed to change it.
     pass.
   - If WebKit can't compile those rules, no page opens, and the app says why.
 
-**Not yet:** the agent channel, the talk path, the voice, photos asked for, and looking for a
-paired server by Bonjour again when its address changes.
+**Not yet:**
+- the agent channel, the talk path, the voice, and photos asked for;
+- looking for a paired server by Bonjour again when its address changes;
+- removing a forgotten pairing's web data store at once while another pairing's page loads. WebKit
+  may keep the store until the next start, which removes it, and the app says so meanwhile.
 
 **Its icon** is the chat bubble from GNOME's Icon Development Kit, which is CC0 (see
 [example/README.md](../example/README.md)), drawn white on blue at 1024 pixels.

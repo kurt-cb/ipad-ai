@@ -63,6 +63,7 @@ final class PairingStoreTests: XCTestCase {
         let old = try store.add(pairing("one.example.org"), token: "EXAMPLE-old").pairing
         let new = try store.add(pairing("one.example.org", pin: String(repeating: "b", count: 64)), token: "EXAMPLE-b")
         XCTAssertTrue(new.keyChanged)
+        XCTAssertEqual(new.keyChangedFor?.id, old.id)
         XCTAssertEqual(new.replaced.map(\.id), [old.id])
         XCTAssertEqual(store.pairings.map(\.id), [new.pairing.id])
         XCTAssertNotEqual(new.pairing.storeId, old.storeId, "another server's pages get a store of their own")
@@ -88,6 +89,7 @@ final class PairingStoreTests: XCTestCase {
         XCTAssertEqual(moved.pairing.id, moving.id, "the same key keeps its pairing")
         XCTAssertEqual(Set(moved.replaced.map(\.id)), [moving.id, stale.id])
         XCTAssertTrue(moved.keyChanged, "two.example.org presents another key than it did")
+        XCTAssertEqual(moved.keyChangedFor?.id, stale.id, "the pairing named is the one whose server changed key")
         XCTAssertEqual(store.pairings.map(\.id), [moving.id])
         XCTAssertEqual(store.pairings.first?.address.host, "two.example.org")
         XCTAssertNil(secrets.get(stale.id.uuidString))

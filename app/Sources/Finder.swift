@@ -17,6 +17,8 @@ final class Finder: ObservableObject {
         let name: String
         var address: ServerAddress?
         let keyHint: String?
+        /// Why the app can't pair with it, when its advertisement names a host it can't use.
+        var unusable: String? = nil
     }
 
     static let type = "_viewer._tcp"
@@ -51,6 +53,7 @@ final class Finder: ObservableObject {
         self.browser = browser
     }
 
+    /// Stop looking. What was found is let go too, so the next look finds and resolves afresh.
     func stop() {
         browser?.cancel()
         browser = nil
@@ -58,6 +61,7 @@ final class Finder: ObservableObject {
             resolver.cancel()
         }
         resolving = [:]
+        found = []
     }
 
     /// The host name and port that Bonjour gives for a name typed with no port: the server
@@ -85,27 +89,45 @@ final class Finder: ObservableObject {
                 hint = txt["key"]
             }
             let known = found.first { $0.name == name }
-            next.append(Found(name: name, address: known?.address, keyHint: hint))
-            if known?.address == nil {
+            next.append(Found(name: name, address: known?.address, keyHint: hint, unusable: known?.unusable))
+            if known?.address == nil && known?.unusable == nil {
                 resolve(name: name, type: type, domain: domain, interface: interface)
             }
         }
         found = next.sorted { $0.name < $1.name }
     }
 
-    /// The host name and port an advertisement names, by a DNS-SD resolve, which stops once answered.
+    /// The host name and port an advertisement names, by a DNS-SD resolve, which stops once
+    /// answered. A resolve that fails is let go, and the next change Bonjour reports tries again. A
+    /// host the app can't pair by isn't tried again: the list says why, since the server would only
+    /// name it again.
     private func resolve(name: String, type: String, domain: String, interface: NWInterface?) {
         guard resolving[name] == nil else { return }
         resolving[name] = Resolver(name: name, type: type, domain: domain,
-                                   interface: UInt32(interface?.index ?? 0)) { [weak self] target, port in
+                                   interface: UInt32(interface?.index ?? 0)) { [weak self] answer in
             guard let self else { return }
             self.resolving[name]?.cancel()
             self.resolving[name] = nil
-            if let address = Finder.address(target: target, port: port),
-               let i = self.found.firstIndex(where: { $0.name == name }) {
+            guard case let .found(target, port) = answer,
+                  let i = self.found.firstIndex(where: { $0.name == name }) else { return }
+            if let address = Finder.address(target: target, port: port) {
                 self.found[i].address = address
+            } else {
+                self.found[i].unusable = Finder.unusable(target: target, port: port)
             }
         }
+    }
+
+    /// Why the host and port an advertisement names can't be paired by.
+    static func unusable(target: String, port: Int) -> String {
+        guard (1...65535).contains(port) else {
+            return "It names port \(port), which no server listens on. Type the server's name and port instead."
+        }
+        var host = target
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return "It names its host as \(host), which the app can't pair by. Type the server's name or address instead."
     }
 
     /// The address a found server is paired by: the host name its advertisement names, without the
@@ -127,24 +149,34 @@ final class Finder: ObservableObject {
     }
 }
 
-/// One DNS-SD resolve of a Bonjour advertisement, answered on the main queue with the host name and
-/// port it names. It stops when cancelled or let go.
+/// One DNS-SD resolve of a Bonjour advertisement, answered once on the main queue: the host name and
+/// port it names, or that it failed. It stops when cancelled or let go.
 final class Resolver {
-    private var ref: DNSServiceRef?
-    private let answer: (String, Int) -> Void
+    enum Answer: Equatable {
+        case found(String, Int)
+        case failed
+    }
 
-    init(name: String, type: String, domain: String, interface: UInt32, answer: @escaping (String, Int) -> Void) {
+    private var ref: DNSServiceRef?
+    private let answer: (Answer) -> Void
+
+    init(name: String, type: String, domain: String, interface: UInt32, answer: @escaping (Answer) -> Void) {
         self.answer = answer
         let context = Unmanaged.passUnretained(self).toOpaque()
         let status = DNSServiceResolve(&ref, 0, interface, name, type, domain, { _, _, _, error, _, target, port, _, _, context in
-            guard error == DNSServiceErrorType(kDNSServiceErr_NoError), let target, let context else { return }
-            Unmanaged<Resolver>.fromOpaque(context).takeUnretainedValue()
-                .answer(String(cString: target), Int(UInt16(bigEndian: port)))
+            guard let context else { return }
+            let resolver = Unmanaged<Resolver>.fromOpaque(context).takeUnretainedValue()
+            if error == DNSServiceErrorType(kDNSServiceErr_NoError), let target {
+                resolver.answer(.found(String(cString: target), Int(UInt16(bigEndian: port))))
+            } else {
+                resolver.answer(.failed)
+            }
         }, context)
         if status == DNSServiceErrorType(kDNSServiceErr_NoError), let ref {
             DNSServiceSetDispatchQueue(ref, .main)
         } else {
             ref = nil
+            DispatchQueue.main.async { answer(.failed) }
         }
     }
 

@@ -28,8 +28,8 @@ final class AppModel: ObservableObject {
     /// Said once the pairing sheet has gone: an alert isn't shown while a sheet is going away.
     private var afterPairingSheet: ViewerError?
     private var pairAfterSettings = false
-    /// Work started in the background: the start, and removing web data stores.
-    private var pending: [Task<Void, Never>] = []
+    /// Work started in the background and not yet done: the start, and removing web data stores.
+    private var pending: [UUID: Task<Void, Never>] = [:]
 
     private let defaults: UserDefaults
     private let asks: Bool
@@ -52,17 +52,17 @@ final class AppModel: ObservableObject {
     }
 
     private func later(_ work: @escaping @MainActor () async -> Void) {
-        pending.append(Task { await work() })
+        let id = UUID()
+        pending[id] = Task {
+            await work()
+            self.pending[id] = nil
+        }
     }
 
     /// Wait until the work started in the background is done.
     func settled() async {
-        while !pending.isEmpty {
-            let tasks = pending
-            pending = []
-            for task in tasks {
-                await task.value
-            }
+        while let task = pending.values.first {
+            await task.value
         }
     }
 
@@ -215,10 +215,10 @@ final class AppModel: ObservableObject {
         let fromSheet = pairingSheet
         pairingSheet = false
         open(kept.pairing.id)
-        if kept.keyChanged {
-            let said = ViewerError.words("\(kept.pairing.name) presents another key than when it was paired, and "
-                                         + "this pairing took the old one's place.",
-                                         fix: "If you didn't expect the server to change, forget this pairing.")
+        if let old = kept.keyChangedFor {
+            let said = ViewerError.words("The server at \(old.address.shown) presents another key than when \(old.name) "
+                                         + "was paired with it, so \(kept.pairing.name) took that pairing's place.",
+                                         fix: "If you didn't expect the server to change, forget \(kept.pairing.name).")
             if fromSheet { afterPairingSheet = said } else { words = said }
         }
         return nil

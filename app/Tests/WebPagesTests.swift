@@ -45,6 +45,10 @@ final class WebPagesTests: XCTestCase {
         return (s.address, s.pin)
     }
 
+    private func listed(_ storeId: UUID, _ defaults: UserDefaults) -> Bool {
+        (defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).contains(storeId.uuidString)
+    }
+
     private func cookies(_ storeId: UUID) async -> [HTTPCookie] {
         await WKWebsiteDataStore(forIdentifier: storeId).httpCookieStore.allCookies()
     }
@@ -55,7 +59,7 @@ final class WebPagesTests: XCTestCase {
         let (address, pin) = try exampleServer()
         let pages = try host(pairing(address, pin: pin, profile: page))
         await pages.prepared()
-        try await until("the page loaded", seconds: 60) { pages.loaded.contains("main") }
+        try await until("the page loaded") { pages.loaded.contains("main") }
         XCTAssertTrue(pages.loaded.contains("main"),
                       "ready \(pages.ready), opened \(pages.opened), said \(pages.words?.words ?? "nothing")")
         XCTAssertNil(pages.words?.words)
@@ -207,7 +211,9 @@ final class WebPagesTests: XCTestCase {
         XCTAssertNotEqual(kept.id, old.id)
         XCTAssertNotEqual(kept.storeId, old.storeId)
         XCTAssertEqual(kept.pin, s.pin)
-        XCTAssertNotNil(model.words?.words.range(of: "another key"), model.words?.words ?? "nothing said")
+        XCTAssertNotNil(model.words?.words.range(of: "another key than when Example was paired with it, "
+                                                     + "so Example Server took that pairing's place"),
+                        model.words?.words ?? "nothing said")
         XCTAssertNil(store.token(for: old.id))
         model.words = nil
 
@@ -225,6 +231,36 @@ final class WebPagesTests: XCTestCase {
         }
         model.forget(kept.id)
         await model.settled()
+    }
+
+    // -- a page loading while a store is removed ------------------------------------------------------
+
+    func testAPageLoadsWhileAnotherStoresRemovalIsTried() async throws {
+        let s = try ExampleServer.numbered(1)
+        for round in 1...3 {
+            let defaults = freshDefaults()
+            let store = PairingStore(defaults: defaults, secrets: MemoryStore())
+            let model = AppModel(store: store, defaults: defaults, asks: false)
+            let held = UUID()
+            var inUse: WKWebsiteDataStore? = WKWebsiteDataStore(forIdentifier: held)
+            _ = await inUse?.httpCookieStore.allCookies()
+            let removing = Task { await model.removeStore(held, ruleIdentifier: "viewer-\(held.uuidString)") }
+
+            let shown = try store.add(pairing(s.address, pin: s.pin, profile: page), token: "EXAMPLE-t").pairing
+            model.open(shown.id)
+            let host = try XCTUnwrap(model.openHost)
+            // Let the store go while the page loads, so its removal is refused, then done, meanwhile.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            inUse = nil
+            try await until("round \(round): the page loaded while another store's removal was tried") {
+                host.loaded.contains("main")
+            }
+            XCTAssertNil(host.words?.words, "round \(round)")
+            // Its removal is let finish, so it doesn't run into the next round.
+            await removing.value
+            model.forget(shown.id)
+            await model.settled()
+        }
     }
 
     // -- the sheets and the start -------------------------------------------------------------------
@@ -256,11 +292,36 @@ final class WebPagesTests: XCTestCase {
         defaults.set([leftover.uuidString], forKey: AppModel.storesToRemoveKey)
 
         let model = AppModel(store: PairingStore(defaults: defaults, secrets: secrets), defaults: defaults, asks: false)
-        try await until("the only pairing opened at the start", seconds: 3) { model.openHost?.pairing.id == only.id }
+        // The order, not the clock: the pairing is open while the leftover, still held, waits to be removed.
+        try await until("the only pairing opened at the start") { model.openHost?.pairing.id == only.id }
+        XCTAssertEqual(model.openHost?.pairing.id, only.id,
+                       "open \(String(describing: model.openHost?.pairing.id)), current \(String(describing: model.store.current)), "
+                       + "problems \(model.problems.mapValues(\.words))")
+        XCTAssertTrue(listed(leftover, defaults), "the pairing opened only once the leftover was removed")
         inUse = nil
         model.forget(only.id)
         await model.settled()
-        XCTAssertFalse((defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).contains(leftover.uuidString),
-                       "the leftover store is removed once it's no longer in use")
+        XCTAssertFalse(listed(leftover, defaults), "the leftover store is removed once it's no longer in use")
+    }
+
+    func testAStoreWebKitKeepsIsSaidAndTheNextStartRemovesIt() async throws {
+        let s = try ExampleServer.numbered(1)
+        let defaults = freshDefaults()
+        let model = AppModel(store: PairingStore(defaults: defaults, secrets: MemoryStore()), defaults: defaults, asks: false)
+        // WebKit refuses to remove a store while a page uses it.
+        let kept = pairing(s.address, pin: s.pin, profile: page)
+        var pages: PageHost? = try host(kept)
+        await pages?.prepared()
+        try await until("the page in the store to be kept loaded") { pages?.loaded.contains("main") == true }
+        await model.removeStore(kept.storeId, ruleIdentifier: Origin.ruleIdentifier(kept))
+        XCTAssertNotNil(model.words?.words.range(of: "couldn't be removed from this iPad yet"), model.words?.words ?? "nothing said")
+        XCTAssertNotNil(model.words?.fix?.range(of: "next time it starts"))
+        XCTAssertTrue(listed(kept.storeId, defaults), "kept on the list for the next start")
+
+        pages?.close()
+        pages = nil
+        let next = AppModel(store: PairingStore(defaults: defaults, secrets: MemoryStore()), defaults: defaults, asks: false)
+        await next.settled()
+        XCTAssertFalse(listed(kept.storeId, defaults), "the next start removed it")
     }
 }
