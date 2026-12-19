@@ -17,7 +17,7 @@ final class PairingStoreTests: XCTestCase {
     }
 
     private func pairing(_ host: String, pin: String = String(repeating: "a", count: 64)) -> Pairing {
-        let profile = #"{"viewer": 1, "name": "\#(host)", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/"}]}"#
+        let profile = #"{"viewer": 1, "name": "\#(host)", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/home"}]}"#
         return Pairing(id: UUID(), address: ServerAddress(host: host, port: 8443), pin: pin, deviceId: "d1",
                        deviceName: "Example iPad", profileJSON: Data(profile.utf8), storeId: UUID(), pairedAt: Date())
     }

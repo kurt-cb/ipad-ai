@@ -4,7 +4,8 @@ import XCTest
 
 /// The pages in WebKit: a page loads only through the pinned key, each pairing's cookies stay in its
 /// own web data store, forgetting a pairing removes its store, and the app says why when a pairing
-/// can't open. The pages load from the example servers the check starts (EXAMPLE_SERVERS).
+/// can't open. The pages load from the example servers the check starts (EXAMPLE_SERVERS), paired
+/// with the code each one's pairing page shows.
 ///
 /// References: docs/DESIGN.md, sections 1 and 2
 @MainActor
@@ -17,8 +18,8 @@ final class WebPagesTests: XCTestCase {
         return defaults
     }
 
-    private let page = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/"}]}"#
-    private let withCookie = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/"}], "features": {"device_cookie": {"name": "example_device", "paths": ["/"]}}}"#
+    private let page = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/home"}]}"#
+    private let withCookie = #"{"viewer": 1, "name": "Example", "buttons": [{"id": "main", "kind": "page", "label": "Main", "icon": "home", "path": "/home"}], "features": {"device_cookie": {"name": "example_device", "paths": ["/home"]}}}"#
 
     private func pairing(_ address: ServerAddress, pin: String, profile: String) -> Pairing {
         Pairing(id: UUID(), address: address, pin: pin, deviceId: "d", deviceName: "Example iPad",
@@ -45,6 +46,19 @@ final class WebPagesTests: XCTestCase {
         return (s.address, s.pin)
     }
 
+    /// A real pairing with example server 1, by the code its pairing page shows: the pairing, with the
+    /// server's own profile, and its token.
+    private func pairedWithExample() async throws -> (Pairing, String) {
+        let s = try ExampleServer.numbered(1)
+        let (status, data) = try await PairingClient().request(s.address, pin: s.pin, path: "/")
+        XCTAssertEqual(status, 200)
+        let page = String(decoding: data, as: UTF8.self)
+        let shown = try XCTUnwrap(page.range(of: #"class="typed code">[0-9]{3} [0-9]{3}<"#, options: .regularExpression),
+                                  "the pairing page shows a code")
+        return try await PairingClient().pair(s.address, code: String(page[shown].filter(\.isNumber)),
+                                              deviceName: "Example iPad")
+    }
+
     private func listed(_ storeId: UUID, _ defaults: UserDefaults) -> Bool {
         (defaults.stringArray(forKey: AppModel.storesToRemoveKey) ?? []).contains(storeId.uuidString)
     }
@@ -56,13 +70,15 @@ final class WebPagesTests: XCTestCase {
     // -- the pinned key ------------------------------------------------------------------------------
 
     func testAPageLoadsThroughThePinnedKey() async throws {
-        let (address, pin) = try exampleServer()
-        let pages = try host(pairing(address, pin: pin, profile: page))
+        let (paired, token) = try await pairedWithExample()
+        let pages = try host(paired, token: token)
         await pages.prepared()
-        try await until("the page loaded") { pages.loaded.contains("main") }
-        XCTAssertTrue(pages.loaded.contains("main"),
+        try await until("the Home page loaded") { pages.loaded.contains("home") }
+        XCTAssertTrue(pages.loaded.contains("home"),
                       "ready \(pages.ready), opened \(pages.opened), said \(pages.words?.words ?? "nothing")")
         XCTAssertNil(pages.words?.words)
+        let title = try await XCTUnwrap(pages.view("home")).evaluateJavaScript("document.title") as? String
+        XCTAssertEqual(title, "Example Server - Example Server", "the Home page itself, given for the device's cookie")
         pages.close()
     }
 
@@ -236,7 +252,6 @@ final class WebPagesTests: XCTestCase {
     // -- a page loading while a store is removed ------------------------------------------------------
 
     func testAPageLoadsWhileAnotherStoresRemovalIsTried() async throws {
-        let s = try ExampleServer.numbered(1)
         for round in 1...3 {
             let defaults = freshDefaults()
             let store = PairingStore(defaults: defaults, secrets: MemoryStore())
@@ -246,14 +261,15 @@ final class WebPagesTests: XCTestCase {
             _ = await inUse?.httpCookieStore.allCookies()
             let removing = Task { await model.removeStore(held, ruleIdentifier: "viewer-\(held.uuidString)") }
 
-            let shown = try store.add(pairing(s.address, pin: s.pin, profile: page), token: "EXAMPLE-t").pairing
+            let (paired, token) = try await pairedWithExample()
+            let shown = try store.add(paired, token: token).pairing
             model.open(shown.id)
             let host = try XCTUnwrap(model.openHost)
             // Let the store go while the page loads, so its removal is refused, then done, meanwhile.
             try await Task.sleep(nanoseconds: 300_000_000)
             inUse = nil
             try await until("round \(round): the page loaded while another store's removal was tried") {
-                host.loaded.contains("main")
+                host.loaded.contains("home")
             }
             XCTAssertNil(host.words?.words, "round \(round)")
             // Its removal is let finish, so it doesn't run into the next round.
@@ -282,17 +298,15 @@ final class WebPagesTests: XCTestCase {
     }
 
     func testALeftoverStoreDoesntHoldUpTheFirstOpen() async throws {
-        let s = try ExampleServer.numbered(1)
         let defaults = freshDefaults()
         let secrets = MemoryStore()
         let only = try PairingStore(defaults: defaults, secrets: secrets)
             .add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "x", profile: page), token: "EXAMPLE-x").pairing
         // The leftover is held by a page loaded in it, which WebKit won't remove a store from.
-        var leftover = pairing(s.address, pin: s.pin, profile: page)
-        leftover.storeId = UUID()
-        var pages: PageHost? = try host(leftover)
+        let (leftover, token) = try await pairedWithExample()
+        var pages: PageHost? = try host(leftover, token: token)
         await pages?.prepared()
-        try await until("the leftover's page loaded") { pages?.loaded.contains("main") == true }
+        try await until("the leftover's page loaded") { pages?.loaded.contains("home") == true }
         defaults.set([leftover.storeId.uuidString], forKey: AppModel.storesToRemoveKey)
 
         let model = AppModel(store: PairingStore(defaults: defaults, secrets: secrets), defaults: defaults, asks: false)
@@ -310,14 +324,13 @@ final class WebPagesTests: XCTestCase {
     }
 
     func testAStoreWebKitKeepsIsSaidAndTheNextStartRemovesIt() async throws {
-        let s = try ExampleServer.numbered(1)
         let defaults = freshDefaults()
         let model = AppModel(store: PairingStore(defaults: defaults, secrets: MemoryStore()), defaults: defaults, asks: false)
         // WebKit refuses to remove a store while a page uses it.
-        let kept = pairing(s.address, pin: s.pin, profile: page)
-        var pages: PageHost? = try host(kept)
+        let (kept, token) = try await pairedWithExample()
+        var pages: PageHost? = try host(kept, token: token)
         await pages?.prepared()
-        try await until("the page in the store to be kept loaded") { pages?.loaded.contains("main") == true }
+        try await until("the page in the store to be kept loaded") { pages?.loaded.contains("home") == true }
         await model.removeStore(kept.storeId, ruleIdentifier: Origin.ruleIdentifier(kept))
         XCTAssertNotNil(model.words?.words.range(of: "couldn't be removed from this iPad yet"), model.words?.words ?? "nothing said")
         XCTAssertNotNil(model.words?.fix?.range(of: "next time it starts"))
