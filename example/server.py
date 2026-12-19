@@ -890,8 +890,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.command not in ("GET", "HEAD", "POST"):
             raise Refusal(501, f"This server doesn't pass on {self.command} requests.")
         body = self._body(MAX_PROXIED_BODY) if self.command == "POST" else None
+        url = urllib.parse.urlsplit(self.path)
+        target = url.path + (f"?{url.query}" if url.query else "")
         try:
-            ex.upstream.forward(self, self.command, self.path, body, DEVICE_COOKIE)
+            ex.upstream.forward(self, self.command, target, body, DEVICE_COOKIE)
         except proxy.Unreachable as e:
             raise Refusal(502, str(e), "Check that server is running, then load the page again.") from None
 

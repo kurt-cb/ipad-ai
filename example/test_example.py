@@ -562,6 +562,15 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
                                 "text/html; charset=utf-8", {"Set-Cookie": "theme=dark; Domain=other.example; Path=/"})
         if self.path == "/app.js":
             return self._answer(200, b"document.title = 'run';", "application/javascript")
+        if self.path == "/cookies":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.send_header("Set-Cookie", f"{server.DEVICE_COOKIE}=not-the-device; Path=/")
+            self.send_header("Set-Cookie", "theme=dark; Path=/")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if self.path == "/old":
             host = self.headers["Host"]
             return self._answer(302, b"", "text/plain", {"Location": f"http://{host}/chart?x=1"})
@@ -678,6 +687,19 @@ class ProxyTest(unittest.TestCase):
         echoed = self.tls("POST", "/echo", self.cookie(app) | {"Content-Type": "application/octet-stream"}, b"\x00hi")
         self.assertEqual(echoed.body, b"\x00hi")
 
+    def test_the_fronted_server_cant_set_the_devices_cookie(self):
+        app = self.paired()
+        answer = self.tls("GET", "/cookies", self.cookie(app))
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.headers.get_all("Set-Cookie"), ["theme=dark; Path=/"],
+                         "the device's cookie is dropped, the others kept")
+
+    def test_only_the_path_and_query_are_passed_on(self):
+        app = self.paired()
+        absolute = f"http://{HOST}:{self.server.port}/chart?x=1"
+        self.tls("GET", absolute, self.cookie(app))
+        self.assertEqual([p for _, p, _ in _Upstream.seen], ["/chart?x=1"])
+
     def test_a_fronted_server_that_doesnt_answer_is_said_in_words(self):
         with tempfile.TemporaryDirectory() as d:
             gone = server.ExampleServer(HOST, HOST, 0, Path(d), wait_s=2,
@@ -695,6 +717,7 @@ class ProxyTest(unittest.TestCase):
 
     def test_a_proxy_config_that_cant_be_used_is_refused(self):
         for bad in ({"to": "ftp://host"}, {"to": "http://host:8000", "buttons": []},
+                    {"to": "http://host:8000/app", "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "/"}]},
                     {"to": "http://host:8000", "buttons": [{"id": "Home", "label": "Home", "icon": "home", "path": "/"}]},
                     {"to": "http://host:8000", "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "//x"}]}):
             with self.assertRaises(ValueError, msg=str(bad)):

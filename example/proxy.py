@@ -24,20 +24,20 @@ class Unreachable(Exception):
 
 
 class Upstream:
-    """The server an example fronts, by its address: http or https, a host, a port, and a path under
-    which its paths sit."""
+    """The server an example fronts, by its address: http or https, a host and a port. Its paths are
+    passed on as they are, so the address has no path of its own."""
 
     def __init__(self, url: str, timeout_s: float = 300):
         parts = urllib.parse.urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment:
-            raise ValueError(f"The server to front is an http or https address, such as http://host:8000: "
-                             f"not {url[:80]!r}.")
+        if (parts.scheme not in ("http", "https") or not parts.hostname or parts.path not in ("", "/")
+                or parts.query or parts.fragment):
+            raise ValueError(f"The server to front is an http or https address with no path, such as "
+                             f"http://host:8000: not {url[:80]!r}.")
         self.url = url
         self.scheme = parts.scheme
         self.host = parts.hostname
         self.port = parts.port or (443 if parts.scheme == "https" else 80)
         self.netloc = parts.netloc
-        self.base = parts.path.rstrip("/")
         self.timeout_s = timeout_s
 
     def _connection(self) -> http.client.HTTPConnection:
@@ -53,7 +53,7 @@ class Upstream:
         conn = self._connection()
         try:
             try:
-                conn.request(method, self.base + target, body=body, headers=headers)
+                conn.request(method, target, body=body, headers=headers)
                 answer = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 raise Unreachable(f"The server this one fronts, at {self.url}, didn't answer: "
@@ -69,6 +69,8 @@ class Upstream:
                 elif low == "location":
                     value = self.own_location(value)
                 elif low == "set-cookie":
+                    if cookie_named(value) == cookie_name:
+                        continue
                     value = without_domain(value)
                 handler.send_header(name, value)
             if length is not None:
@@ -92,10 +94,7 @@ class Upstream:
         """A redirect to the other server's own address, written as a path on this one."""
         parts = urllib.parse.urlsplit(location)
         if parts.scheme in ("http", "https") and parts.netloc == self.netloc:
-            path = parts.path
-            if self.base and path.startswith(self.base):
-                path = path[len(self.base):] or "/"
-            return urllib.parse.urlunsplit(("", "", path, parts.query, parts.fragment))
+            return urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, parts.fragment))
         return location
 
 
@@ -118,6 +117,11 @@ def without_cookie(header: str, name: str) -> str:
     except http.cookies.CookieError:
         return ""
     return "; ".join(f"{k}={m.coded_value}" for k, m in jar.items() if k != name)
+
+
+def cookie_named(set_cookie: str) -> str:
+    """The name of the cookie a Set-Cookie sets."""
+    return set_cookie.split(";", 1)[0].split("=", 1)[0].strip()
 
 
 def without_domain(set_cookie: str) -> str:

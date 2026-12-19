@@ -104,8 +104,10 @@ another web server, so the app shows that server's pages:
 - The device's credential is checked first, and never passed on, nor is the device's cookie. A
   request without it reaches nothing, and gets the way to the pairing page.
 - The profile's name and page buttons are the config's. The device's cookie goes to every path.
-- A redirect to the other server's own address comes back as a path on this one, and a cookie it
-  sets is kept to this one. An answer is passed on as it's read, so a stream of events flows.
+- `to` is the other server's address with no path of its own. Each request's path and query are
+  passed on as they are.
+- A redirect to the other server's own address comes back as a path on this one. A cookie it sets
+  is kept to this one, except one with the device's cookie's name, which it may never set. An answer is passed on as it's read, so a stream of events flows.
 - GET, HEAD and POST are passed on. A WebSocket isn't.
 - If the other server doesn't answer, the page says so in words.
 - The plain-http door still serves the pairing page alone, at `/` and `/pair`.
