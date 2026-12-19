@@ -728,6 +728,11 @@ class ProxyTest(unittest.TestCase):
                     {"to": "http://host:8000", "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "//x"}]}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 server.check_proxy(bad)
+# A server to front, named in a config and never reached by these tests.
+FRONTED = {"to": f"http://{HOST}:9", "name": "Fronted",
+           "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "/"}]}
+
+
 class ProfileRevisionTest(unittest.TestCase):
     """The profile's revision: it follows the profile and its pages, a matching If-None-Match is
     answered 304, the config and pages are read again without a restart, a bad config is kept out,
@@ -815,12 +820,35 @@ class ProfileRevisionTest(unittest.TestCase):
         self.config.write_text(json.dumps({"users": ["user1"]}))
         self.assertTrue(self.server.reload())
         for bad in ("{ not json", json.dumps({"users": ["not a name"]}), json.dumps({"users": ["user1", "user1"]}),
-                    json.dumps({"users": "user1"})):
+                    json.dumps({"users": "user1"}), json.dumps(["user1"]),
+                    json.dumps({"users": ["user1"], "proxy": {"to": "ftp://host"}})):
             self.config.write_text(bad)
             with self.assertLogs("example", "WARNING") as logged:
                 self.assertFalse(self.server.reload(), bad)
             self.assertIn("the one before is kept", logged.output[0])
             self.assertEqual(self.server.users, ["user1"], bad)
+            self.assertIsNone(self.server.upstream, bad)
+
+    def test_a_proxy_added_or_taken_out_of_the_config_is_used_without_a_restart(self):
+        self.config.write_text(json.dumps({"users": [], "proxy": FRONTED}))
+        self.assertTrue(self.server.reload())
+        self.assertEqual((self.server.pairing_path, self.server.upstream.url), ("/pair", FRONTED["to"]))
+        self.assertEqual(self.profile().json()["profile"]["name"], "Fronted")
+        self.config.write_text(json.dumps({"users": []}))
+        self.assertTrue(self.server.reload())
+        self.assertEqual((self.server.pairing_path, self.server.upstream), ("/", None))
+        self.assertEqual(self.profile().json()["profile"]["name"], "Example Server")
+
+    def test_a_proxied_button_at_one_of_the_examples_own_paths_carries_no_revision(self):
+        at_home = {**FRONTED, "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "/home"}]}
+        self.config.write_text(json.dumps({"users": [], "proxy": at_home}))
+        self.assertTrue(self.server.reload())
+        before = self.profile().json()["profile"]
+        self.assertNotIn("revision", before["buttons"][0], "the page is the fronted server's, not the example's file")
+        self.change("index.html")
+        self.assertTrue(self.server.reload())
+        self.assertEqual(self.profile().json()["profile"]["revision"], before["revision"],
+                         "the example's own Home changing changes nothing it fronts")
 
     def test_a_config_change_reaches_the_profiles_about_and_its_revision(self):
         before = self.profile().json()["profile"]
@@ -895,10 +923,31 @@ class SettingsAndAboutTest(unittest.TestCase):
         self.assertEqual(self.change({"id": "home-context", "value": False}).status, 200)
         self.assertNotIn(b"user1's Home", home())
 
+    def test_turning_whose_home_off_gives_home_another_revision_and_the_app_is_told(self):
+        home = lambda profile: next(b for b in profile["buttons"] if b["id"] == "home")
+        others = lambda profile: {b["id"]: b.get("revision") for b in profile["buttons"] if b["id"] != "home"}
+        self.app.hello()
+        self.app.poll()
+        before = self.app.profile
+        threading.Timer(0.3, self.server.set_setting, ({"id": "home-context", "value": False},)).start()
+        poll_until(self.app, "profile", seconds=15)
+        after = self.app.profile
+        self.assertNotEqual(after["revision"], before["revision"])
+        self.assertNotEqual(home(after)["revision"], home(before)["revision"])
+        self.assertEqual(others(after), others(before), "only Home shows the setting")
+        self.assertEqual(self.change({"id": "home-context", "value": True}).status, 200)
+        self.assertEqual(self.app.get(f"{client.WELL_KNOWN}/profile").json()["profile"]["revision"], before["revision"],
+                         "turned on again, Home is as it was")
+
     def test_a_value_the_server_cant_take_is_refused_in_words_and_nothing_changes(self):
         for doc, words in (({"id": "code-life", "value": "7"}, "is one of: 5 minutes, 15 minutes"),
+                           ({"id": "code-life", "value": ["15"]}, "is one of: 5 minutes, 15 minutes"),
+                           ({"id": "code-life", "value": {"minutes": 15}}, "is one of: 5 minutes, 15 minutes"),
+                           ({"id": "code-life", "value": 15}, "is one of: 5 minutes, 15 minutes"),
                            ({"id": "home-context", "value": "yes"}, "is on or off"),
+                           ({"id": "home-context", "value": [True]}, "is on or off"),
                            ({"id": "volume", "value": True}, "There's no setting volume"),
+                           ({"id": ["code-life"], "value": "15"}, "There's no setting"),
                            ({"id": "code-life"}, "Send one setting")):
             answer = self.change(doc)
             self.assertEqual(answer.status, 400, doc)

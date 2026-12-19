@@ -35,9 +35,12 @@ key.
 - **A profile with a revision,** served with it as its ETag, and answered `304` when the app already
   holds it. Each page button carries the revision of its page's content.
   - The server looks at its config and its pages every 2 seconds, and reads them again when one
-    changes, with no restart. A config that can't be used is refused, said on its terminal, and
-    the one before is kept.
-  - Each app whose profile changed and whose channel is up is sent `profile` at once.
+    changes, with no restart: its users and its proxy both. A config that can't be used is
+    refused, said on its terminal, and the one before is kept.
+  - A setting that changes what a page shows changes its revision too: turning "Show whose Home
+    it is" off or on gives a user's Home another revision.
+  - Each app whose profile changed and whose channel is up is sent `profile` at once, after a
+    config or page change and after a setting's change.
 - **Its sections of the app's Settings and About.**
   - Settings: two settings it declares, "Show whose Home it is" (a toggle) and "How long a code
     lasts" (a choice of 5, 15, 30 or 60 minutes). The app reads and sets their values at

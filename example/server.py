@@ -329,7 +329,9 @@ class ExampleServer:
         self.config_path = Path(config) if config else None
         # How often it looks for a changed config or page, in seconds; None not to look.
         self.watch_s = watch_s
-        if proxied is None and self.config_path is not None:
+        # A proxy from the config is read again with it; one given here stays as given.
+        self._proxy_from_config = proxied is None and self.config_path is not None
+        if self._proxy_from_config:
             proxied = load_config(self.config_path).get("proxy")
         # The server this one fronts, from the config's proxy; None when it serves its own pages.
         self.proxied = check_proxy(proxied) if proxied else None
@@ -341,6 +343,7 @@ class ExampleServer:
             users = load_config(self.config_path).get("users", [])
         self.users = check_users(list(users or []))
         self.codes: dict[str | None, Code] = {user: Code(code_life_s) for user in (self.users or [None])}
+        self.settings: Settings | None = None
         self.profile = self._read_profile()
         self.devices: Devices | None = None
         self.pin = ""
@@ -357,6 +360,8 @@ class ExampleServer:
         self._lines = 0
         self._turns: dict[tuple[str, str], dict] = {}
         self._lock = threading.Lock()
+        # Held while the profile is read again, so a reload and a setting's change take turns.
+        self._reading = threading.Lock()
         self._stopping = False
         self._httpd: _Server | None = None
         self._plain: _Server | None = None
@@ -469,7 +474,15 @@ class ExampleServer:
             for button in profile["buttons"]:
                 if button["id"] == "home":
                     button["path"] = f"/home?user={urllib.parse.quote(user)}"
+                    if "revision" in button:
+                        shows = "on" if self._home_context() else "off"
+                        mixed = f"{button['revision']} context {shows}".encode()
+                        button["revision"] = hashlib.sha256(mixed).hexdigest()[:12]
         return revised(profile)
+
+    def _home_context(self) -> bool:
+        """Whether a user's Home says whose it is: the setting, on until the server has its settings."""
+        return bool(self.settings.values()["home-context"]) if self.settings else True
 
     # -- reading the config and pages again ------------------------------------------------------------
 
@@ -510,31 +523,54 @@ class ExampleServer:
         """Take the config and the pages as they are now. A config that can't be used is refused, in
         words, and the one before is kept. Each app whose profile changed, and whose channel is up,
         is told at once."""
-        if self.config_path is not None:
-            try:
-                users = check_users(load_config(self.config_path).get("users", []))
-            except (OSError, ValueError) as e:
-                log.warning("The config at %s can't be used, so the one before is kept: %s",
-                            self.config_path, _words(e))
-                return False
-            self._set_users(users)
-        devices = self.devices.listed() if self.devices else []
-        before = {d["id"]: self.profile_for(d)["revision"] for d in devices}
-        self.profile = self._read_profile()
-        told = 0
-        for d in devices:
-            if self.profile_for(d)["revision"] != before[d["id"]] and self._tell(d["id"], "profile"):
-                told += 1
+        with self._reading:
+            if self.config_path is not None:
+                try:
+                    config = load_config(self.config_path)
+                    users = check_users(config.get("users", []))
+                    proxied = check_proxy(config["proxy"]) if config.get("proxy") else None
+                except (OSError, ValueError) as e:
+                    log.warning("The config at %s can't be used, so the one before is kept: %s",
+                                self.config_path, _words(e))
+                    return False
+            before = self._revisions()
+            if self.config_path is not None:
+                self._set_users(users)
+                if self._proxy_from_config:
+                    self.proxied = proxied
+                    self.upstream = proxy.Upstream(proxied["to"]) if proxied else None
+            told = self._tell_changed(before)
         log.info("The config and pages were read again. %d app%s told of a new profile.", told,
                  "" if told == 1 else "s")
         return True
 
     def set_setting(self, change: object) -> dict:
-        """Set one of the server's settings, as the app's Settings asks; the values, or its refusal."""
-        values = self.settings.set(change)
-        self._apply_settings()
-        log.info("A setting was changed from the app: %s.", change["id"])
+        """Set one of the server's settings, as the app's Settings asks; the values, or its refusal.
+        Each app whose profile it changes, and whose channel is up, is told at once."""
+        with self._reading:
+            before = self._revisions()
+            values = self.settings.set(change)
+            self._apply_settings()
+            told = self._tell_changed(before)
+        log.info("A setting was changed from the app: %s. %d app%s told of a new profile.", change["id"],
+                 told, "" if told == 1 else "s")
         return values
+
+    def _revisions(self) -> dict[str, str]:
+        """Each paired device's profile revision, by the device's id."""
+        devices = self.devices.listed() if self.devices else []
+        return {d["id"]: self.profile_for(d)["revision"] for d in devices}
+
+    def _tell_changed(self, before: dict[str, str]) -> int:
+        """Read the profile again, and tell each app whose profile is no longer the one in [before];
+        how many were told."""
+        self.profile = self._read_profile()
+        told = 0
+        for d in self.devices.listed() if self.devices else []:
+            moved = d["id"] in before and self.profile_for(d)["revision"] != before[d["id"]]
+            if moved and self._tell(d["id"], "profile"):
+                told += 1
+        return told
 
     def _apply_settings(self) -> None:
         """What the settings change: the life of each code made from now on."""
@@ -564,7 +600,7 @@ class ExampleServer:
         device paired as."""
         page = (self.pages_dir / PAGES[path]).read_text(encoding="utf-8")
         user = device.get("user")
-        if path == "/home" and user and self.settings.values()["home-context"]:
+        if path == "/home" and user and self._home_context():
             context = (f'<p id="context">This is {html.escape(user)}\'s Home. The server knows it from this '
                        f"device's pairing, not from the page's address.</p>")
             page = page.replace(CONTEXT_MARK, context)
@@ -1175,7 +1211,7 @@ def _refused(setting: dict, value: object) -> str | None:
     """Why a value can't be the setting's, in words; None when it can."""
     if setting["kind"] == "toggle":
         return None if isinstance(value, bool) else f"\"{setting['label']}\" is on or off: true or false."
-    if value in {c["value"] for c in setting["choices"]}:
+    if isinstance(value, str) and value in {c["value"] for c in setting["choices"]}:
         return None
     return f"\"{setting['label']}\" is one of: " + ", ".join(c["label"] for c in setting["choices"]) + "."
 
@@ -1190,6 +1226,8 @@ def load_config(path: Path) -> dict:
     if not path.exists():
         return {}
     config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError(f"{path}: the config is a JSON object.")
     users = config.get("users", [])
     if not isinstance(users, list) or not all(isinstance(u, str) for u in users):
         raise ValueError(f"{path}: users is a list of names.")
