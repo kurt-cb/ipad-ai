@@ -385,7 +385,8 @@ class ExampleServer:
             self.http_port = self._plain.server_address[1]
             threading.Thread(target=self._plain.serve_forever, name="example-pairing-page", daemon=True).start()
         if self.watch_s:
-            threading.Thread(target=self._watch, name="example-watch", daemon=True).start()
+            # The stamps are taken here, so a change made just after start() is never missed.
+            threading.Thread(target=self._watch, args=(self._stamps(),), name="example-watch", daemon=True).start()
         log.info("Example Server on port %d, its key %s", self.port, self.pin)
         log.info("Its pairing page: %s", ", ".join(self.pairing_urls()))
         return self
@@ -498,8 +499,7 @@ class ExampleServer:
                 stamps[str(f)] = (st.st_mtime_ns, st.st_size)
         return stamps
 
-    def _watch(self) -> None:
-        seen = self._stamps()
+    def _watch(self, seen: dict[str, tuple[int, int]]) -> None:
         while not self._stop_watching.wait(self.watch_s):
             now = self._stamps()
             if now != seen:
