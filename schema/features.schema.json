@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://viewer.invalid/contract/v1/features.schema.json",
   "title": "The bodies of the profile's features, version 1",
-  "description": "What the app sends to, and is answered by, the paths a profile's features name: the talk path, the blocked log, the addresses and the update. Validate a body with its own definition: {\"$ref\": \"features.schema.json#/$defs/talk_answer\"}.",
+  "description": "What the app sends to, and is answered by, the paths a profile's features name: the talk path, the blocked log, the addresses, the update and the server's settings. Validate a body with its own definition: {\"$ref\": \"features.schema.json#/$defs/talk_answer\"}.",
   "$defs": {
     "talk_answer": {
       "type": "object",
@@ -151,6 +151,54 @@
             "maxLength": 45,
             "pattern": "^[0-9A-Fa-f:.]+$"
           }
+        }
+      }
+    },
+    "settings_values": {
+      "type": "object",
+      "required": [
+        "ok",
+        "values"
+      ],
+      "additionalProperties": false,
+      "description": "200 to GET <settings.values>, and to a POST of setting_change: each declared setting's value, by its id. A toggle's is a boolean, a choice's one of its choices' values.",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "values": {
+          "type": "object",
+          "maxProperties": 8,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9-]{0,23}$"
+          },
+          "additionalProperties": {
+            "type": [
+              "boolean",
+              "string"
+            ]
+          }
+        }
+      }
+    },
+    "setting_change": {
+      "type": "object",
+      "required": [
+        "id",
+        "value"
+      ],
+      "additionalProperties": false,
+      "description": "POST <settings.values>: one setting set by the person. A value the server can't take is refused in words, as a refusal.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,23}$"
+        },
+        "value": {
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       }
     }

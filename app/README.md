@@ -46,6 +46,7 @@ needed to change it.
 - the agent channel, the talk path, the voice, and photos asked for;
 - looking for a paired server by Bonjour again when its address changes;
 - a pairing per server and user: today one server's pairings replace each other, whatever the user;
+- Settings and About in two sections, the app's and the server's, with switching from Settings;
 - removing a forgotten pairing's web data store at once while another pairing's page loads. WebKit
   may keep the store until the next start, which removes it, and the app says so meanwhile.
 

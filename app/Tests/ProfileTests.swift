@@ -22,7 +22,8 @@ final class ProfileTests: XCTestCase {
     /// still never send them.
     private static let readPast: Set<String> = [
         "profile.page-with-target.json", "profile.unknown-feature.json", "profile.unknown-icon.json",
-        "profile.bridge-alias-not-a-name.json",
+        "profile.bridge-alias-not-a-name.json", "profile.settings-path-and-items.json",
+        "profile.setting-choice-without-choices.json",
     ]
 
     private func profiles(in folder: String) throws -> [URL] {

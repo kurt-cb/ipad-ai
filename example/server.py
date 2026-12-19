@@ -7,6 +7,8 @@ It serves, over TLS with a key of its own:
   that user's context;
 - a profile with a revision, served with an ETag: the server reads its config and pages again when
   they change, without a restart, and tells each app whose channel is up;
+- its sections of the app's Settings and About: two settings it declares, whose values it keeps,
+  and its version and users;
 - pairing under /.well-known/viewer/, with the code the page shows;
 - a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
 - the pages those buttons show, to the paired app alone, and their icons;
@@ -86,6 +88,15 @@ PAIRING_STATE = "/pairing-state"
 DEVICE_COOKIE = "example_device"
 CONTEXT_MARK = "<!-- the device's context -->"
 WATCH_S = 2
+VERSION = "0.3.0"
+SETTINGS_PATH = "/viewer/settings"
+CODE_LIVES = ("5", "15", "30", "60")
+SETTINGS = [
+    {"id": "home-context", "label": "Show whose Home it is", "kind": "toggle",
+     "help": "A device paired as a user sees that user's name on Home."},
+    {"id": "code-life", "label": "How long a code lasts", "kind": "choice",
+     "choices": [{"value": m, "label": f"{m} minutes"} for m in CODE_LIVES]},
+]
 USER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
 TURN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -149,6 +160,7 @@ def _own_profile(wait_s: int) -> dict:
             "talk": {"path": TALK},
             "voice": {},
         },
+        "settings": {"items": copy.deepcopy(SETTINGS), "values": SETTINGS_PATH},
     }
 
 
@@ -355,6 +367,9 @@ class ExampleServer:
     def start(self) -> "ExampleServer":
         key_file, cert_file, self.pin = selfsigned.key_and_certificate(self.state_dir, self.name)
         self.devices = Devices(self.state_dir)
+        self.settings = Settings(self.state_dir, {"home-context": True,
+                                                  "code-life": _nearest_life(self.code_life_s)})
+        self._apply_settings()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_file, key_file)
@@ -458,12 +473,17 @@ class ExampleServer:
     # -- reading the config and pages again ------------------------------------------------------------
 
     def _read_profile(self) -> dict:
-        """The profile, each page button carrying the revision of its page's content."""
+        """The profile, each page button carrying the revision of its page's content, and its About
+        saying the server's version and its users."""
         profile = make_profile(self.wait_s, self.proxied)
         for button in profile["buttons"]:
             if button["kind"] == "page" and button["path"] in PAGES and not self.upstream:
                 content = (self.pages_dir / PAGES[button["path"]]).read_bytes()
                 button["revision"] = hashlib.sha256(content).hexdigest()[:12]
+        profile["about"] = {"items": [
+            {"label": "Version", "value": VERSION},
+            {"label": "Users", "value": ", ".join(self.users) if self.users else "none: one code pairs any device"},
+        ]}
         return profile
 
     def _stamps(self) -> dict[str, tuple[int, int]]:
@@ -509,6 +529,19 @@ class ExampleServer:
                  "" if told == 1 else "s")
         return True
 
+    def set_setting(self, change: object) -> dict:
+        """Set one of the server's settings, as the app's Settings asks; the values, or its refusal."""
+        values = self.settings.set(change)
+        self._apply_settings()
+        log.info("A setting was changed from the app: %s.", change["id"])
+        return values
+
+    def _apply_settings(self) -> None:
+        """What the settings change: the life of each code made from now on."""
+        self.code_life_s = int(self.settings.values()["code-life"]) * 60
+        for code in self.codes.values():
+            code.life_s = self.code_life_s
+
     def _set_users(self, users: list[str]) -> None:
         """The users a device can pair as now. A user kept keeps their code."""
         with self._lock:
@@ -531,7 +564,7 @@ class ExampleServer:
         device paired as."""
         page = (self.pages_dir / PAGES[path]).read_text(encoding="utf-8")
         user = device.get("user")
-        if path == "/home" and user:
+        if path == "/home" and user and self.settings.values()["home-context"]:
             context = (f'<p id="context">This is {html.escape(user)}\'s Home. The server knows it from this '
                        f"device's pairing, not from the page's address.</p>")
             page = page.replace(CONTEXT_MARK, context)
@@ -943,6 +976,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._pair()
         if get and path == f"{WELL_KNOWN}/me":
             return self._json(200, {"ok": True, "device": self._device()})
+        if get and path == SETTINGS_PATH:
+            self._device()
+            return self._json(200, {"ok": True, "values": ex.settings.values()})
+        if self.command == "POST" and path == SETTINGS_PATH:
+            self._device()
+            return self._json(200, {"ok": True, "values": ex.set_setting(self._json_body())})
         if get and path == f"{WELL_KNOWN}/profile":
             self._device()
             profile = ex.profile_for(self._device())
@@ -1094,6 +1133,56 @@ def check_users(users: list) -> list[str]:
     if len(set(users)) != len(users):
         raise ValueError("A user is listed twice.")
     return list(users)
+
+
+class Settings:
+    """The server's declared settings' values, kept in the state folder."""
+
+    def __init__(self, folder: Path, defaults: dict):
+        self._file = folder / "settings.json"
+        self._lock = threading.Lock()
+        self._values = dict(defaults)
+        if self._file.exists():
+            with contextlib.suppress(ValueError, OSError):
+                kept = json.loads(self._file.read_text())
+                for setting in SETTINGS:
+                    if setting["id"] in kept and _refused(setting, kept[setting["id"]]) is None:
+                        self._values[setting["id"]] = kept[setting["id"]]
+
+    def values(self) -> dict:
+        with self._lock:
+            return dict(self._values)
+
+    def set(self, change: object) -> dict:
+        if not isinstance(change, dict) or set(change) != {"id", "value"}:
+            raise Refusal(400, 'Send one setting as {"id": "code-life", "value": "15"}.')
+        setting = next((s for s in SETTINGS if s["id"] == change["id"]), None)
+        if setting is None:
+            raise Refusal(400, f"There's no setting {str(change['id'])[:40]} on this server.")
+        why = _refused(setting, change["value"])
+        if why:
+            raise Refusal(400, why)
+        with self._lock:
+            self._values[setting["id"]] = change["value"]
+            tmp = self._file.with_suffix(".tmp")
+            tmp.touch(mode=0o600)
+            tmp.write_text(json.dumps(self._values, indent=1))
+            tmp.replace(self._file)
+            return dict(self._values)
+
+
+def _refused(setting: dict, value: object) -> str | None:
+    """Why a value can't be the setting's, in words; None when it can."""
+    if setting["kind"] == "toggle":
+        return None if isinstance(value, bool) else f"\"{setting['label']}\" is on or off: true or false."
+    if value in {c["value"] for c in setting["choices"]}:
+        return None
+    return f"\"{setting['label']}\" is one of: " + ", ".join(c["label"] for c in setting["choices"]) + "."
+
+
+def _nearest_life(life_s: float) -> str:
+    """The code-life choice nearest a code's life in seconds."""
+    return min(CODE_LIVES, key=lambda m: abs(int(m) * 60 - life_s))
 
 
 def load_config(path: Path) -> dict:

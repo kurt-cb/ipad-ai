@@ -40,5 +40,11 @@
       "max_mb": 20
     },
     "screenshot": {}
+  },
+  "settings": {
+    "path": "/desk/settings"
+  },
+  "about": {
+    "path": "/desk/about"
   }
 }

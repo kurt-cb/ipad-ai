@@ -1,0 +1,23 @@
+{
+  "viewer": 1,
+  "name": "Example",
+  "buttons": [
+    {
+      "id": "main",
+      "kind": "page",
+      "label": "Main",
+      "icon": "home",
+      "path": "/"
+    }
+  ],
+  "settings": {
+    "items": [
+      {
+        "id": "size",
+        "label": "Size",
+        "kind": "choice"
+      }
+    ],
+    "values": "/v"
+  }
+}

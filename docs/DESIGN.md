@@ -37,8 +37,9 @@ made-up servers. This document says what they mean and why.
   opens the only one.
 - A switch button on the bar moves to another pairing at any time.
 - **A pairing is the server's key and its user together.** A server that pairs devices as users
-  says which in `pair_answer`'s `device.user`. One device paired with one server as two users holds
-  two pairings, each in the list, and the switch moves between them.
+  says which in `pair_answer`'s `device.user`. A new server or a new user adds a pairing, and never
+  removes another: one device paired with one server as two users holds two pairings, each in the
+  list, and the switch moves between them.
 - Each pairing has its own key, token, profile, cookies and web storage. A page of one server never
   sees another's, and one user's pages never see another user's.
 - **How the iPad keeps them apart:**
@@ -196,6 +197,8 @@ Every other path comes from the profile.
     path, settings or own revision changed, and keeps the others as they are.
   - A server that changes the profile while an app's channel is up sends that app `profile` at once.
     Without the channel, the app learns of it at its next start or return to the foreground.
+- **`settings`, `about`:** the server's sections of the app's Settings and About (below). Each is
+  a page of the server's (`path`), or a few items it declares (`items`), never both.
 - **Rules the schema can't say,** checked by the tests too:
   - every `id` is unique;
   - at most one button is `under`, and at most one has `start`;
@@ -223,8 +226,24 @@ Every other path comes from the profile.
 - the pinned key, and the lock to the paired server;
 - the platform's own prompts for the mic and the camera;
 - the native parts: the mic, the sound, alarms, the camera, the screen grab, the background work;
-- settings: the list of pairings, forgetting one, the stopped addresses, the version;
+- Settings and About, each in two sections, the app's own and the server's (below);
 - the limits on counts and lengths.
+
+**Settings and About.** Each has two sections: the app's own, first, then the paired server's.
+- **Settings, the app's section:**
+  - every pairing, each its server and its user; a tap switches to it, as the bar's switch does;
+  - forgetting one, and pairing with another server;
+  - the mic and speaker choices, when those features are on;
+  - the addresses stopped.
+- **Settings, the server's section,** from the profile's `settings`:
+  - `items`: up to 8 settings, each a toggle or a choice. The app reads their values from
+    `settings.values` when the section opens, and sets one at a time as the person changes it
+    (section 6). A refusal is said in its words, and the setting shows its value as before.
+  - `path`: a page of the server's, shown in the section, in the pairing's own web data store.
+  - Without `settings`, the section says the server has none.
+- **About, the app's section:** its name, version and build, and its licence.
+- **About, the server's section,** from the profile: its `name`, then `about`'s `items`, each a
+  label and a line, or the page at `about.path`. Without `about`, the name alone.
 
 ## 3. The agent channel
 
@@ -341,6 +360,8 @@ A page checks `bridge` and `does`, never the app's version.
   - The app asks at each start, and keeps them.
   - When the address it paired at stops presenting the key, it tries each of them with a handshake
     only. The first that presents the pinned key is the server.
+- **`settings.values`:** `GET` gives `settings_values`, each declared setting's value by its id. A
+  `POST` of `setting_change` sets one, and is answered with the values, or refused in words.
 - **`update.path`:** `update_answer`, the app release the server carries.
   - The app installs it only when its `code` is higher than its own, and only after checking the
     size and the `sha256`.

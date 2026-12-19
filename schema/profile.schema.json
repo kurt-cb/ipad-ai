@@ -64,6 +64,119 @@
     },
     "features": {
       "$ref": "#/$defs/features"
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The server's section of the app's Settings: a page of the server's (path), or a few settings it declares (items), whose values the app reads and sets at values. One or the other.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path",
+          "description": "A page of the server's, shown as the server's section."
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/setting"
+          }
+        },
+        "values": {
+          "$ref": "#/$defs/path",
+          "description": "items: GET gives features.schema.json's settings_values; POST a setting_change sets one, and is answered with the values."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "items"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "items",
+            "values"
+          ],
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
+    },
+    "about": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The server's section of the app's About: a page of the server's (path), or a few lines it declares (items). One or the other.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path",
+          "description": "A page of the server's, shown as the server's section."
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              },
+              "value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ],
+          "not": {
+            "required": [
+              "items"
+            ]
+          }
+        },
+        {
+          "required": [
+            "items"
+          ],
+          "not": {
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
     }
   },
   "$defs": {
@@ -424,6 +537,84 @@
               "$ref": "#/$defs/path"
             }
           }
+        }
+      }
+    },
+    "setting": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "additionalProperties": false,
+      "description": "One setting the server declares for its section of the app's Settings.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/button_id",
+          "description": "Unique among the settings; its value is kept under it."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "kind": {
+          "enum": [
+            "toggle",
+            "choice"
+          ],
+          "description": "toggle: on or off, a boolean value; choice: one of choices, a string value."
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "value",
+              "label"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "value": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              }
+            }
+          }
+        },
+        "help": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "A line under the setting, saying what it does."
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "choice"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "choices"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "choices"
+          ]
         }
       }
     }

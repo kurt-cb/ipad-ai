@@ -32,7 +32,7 @@ for _name in ("pairing", "channel", "features"):
 
 BODIES = {"profile", "pair_request", "pair_answer", "me_answer", "profile_answer", "refusal",
           "poll_answer", "events_post", "screenshot_data", "play_data", "talk_answer",
-          "blocked_post", "update_answer", "addresses_answer"}
+          "blocked_post", "update_answer", "addresses_answer", "settings_values", "setting_change"}
 
 
 def validator(definition: str) -> Draft202012Validator:

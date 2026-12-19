@@ -84,5 +84,47 @@
     "update": {
       "path": "/viewer/app"
     }
+  },
+  "settings": {
+    "items": [
+      {
+        "id": "home-context",
+        "label": "Show whose Home it is",
+        "kind": "toggle",
+        "help": "A device paired as a user sees that user's name on Home."
+      },
+      {
+        "id": "code-life",
+        "label": "How long a code lasts",
+        "kind": "choice",
+        "choices": [
+          {
+            "value": "5",
+            "label": "5 minutes"
+          },
+          {
+            "value": "15",
+            "label": "15 minutes"
+          },
+          {
+            "value": "30",
+            "label": "30 minutes"
+          }
+        ]
+      }
+    ],
+    "values": "/viewer/settings"
+  },
+  "about": {
+    "items": [
+      {
+        "label": "Version",
+        "value": "0.3.0"
+      },
+      {
+        "label": "Users",
+        "value": "user1, user2"
+      }
+    ]
   }
 }

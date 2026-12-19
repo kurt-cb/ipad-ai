@@ -38,6 +38,12 @@ key.
     changes, with no restart. A config that can't be used is refused, said on its terminal, and
     the one before is kept.
   - Each app whose profile changed and whose channel is up is sent `profile` at once.
+- **Its sections of the app's Settings and About.**
+  - Settings: two settings it declares, "Show whose Home it is" (a toggle) and "How long a code
+    lasts" (a choice of 5, 15, 30 or 60 minutes). The app reads and sets their values at
+    `/viewer/settings` with the device's token, and a value it can't take is refused in words. The
+    values are kept in its state folder.
+  - About: its version, and the users its config lists.
 - **The agent channel,** a long poll at `/viewer/channel`. Its agent can show a page on the device
   (`show`) or say a line there (`play`).
 - **The talk path,** at `/viewer/talk`. A turn of the person's voice is heard by its ears, and its

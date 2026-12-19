@@ -309,6 +309,12 @@ class ExampleServerTest(unittest.TestCase):
                 check("pairing.schema.json#/$defs/pair_answer", app.pair(usual.new_code()).json())
                 check("profile.schema.json", app.profile)
                 check("pairing.schema.json#/$defs/me_answer", app.get(f"{client.WELL_KNOWN}/me").json())
+                check("features.schema.json#/$defs/settings_values", app.get(server.SETTINGS_PATH).json())
+                change = {"id": "code-life", "value": "15"}
+                check("features.schema.json#/$defs/setting_change", change)
+                check("features.schema.json#/$defs/settings_values", app.post_json(server.SETTINGS_PATH, change).json())
+                check("pairing.schema.json#/$defs/refusal",
+                      app.post_json(server.SETTINGS_PATH, {"id": "code-life", "value": "7"}).json())
                 check("pairing.schema.json#/$defs/refusal", client.App(HOST, usual.port).pair("000000").json())
                 app.hello()
                 agent = in_background(usual.say, app.device["id"], "Checked against the schema.")
@@ -816,6 +822,14 @@ class ProfileRevisionTest(unittest.TestCase):
             self.assertIn("the one before is kept", logged.output[0])
             self.assertEqual(self.server.users, ["user1"], bad)
 
+    def test_a_config_change_reaches_the_profiles_about_and_its_revision(self):
+        before = self.profile().json()["profile"]
+        self.config.write_text(json.dumps({"users": ["user1", "visitor"]}))
+        self.assertTrue(self.server.reload())
+        after = self.profile().json()["profile"]
+        self.assertIn({"label": "Users", "value": "user1, visitor"}, after["about"]["items"])
+        self.assertNotEqual(after["revision"], before["revision"])
+
     def test_an_app_whose_channel_is_up_is_told_at_once(self):
         self.app.hello()
         self.app.poll()
@@ -824,6 +838,81 @@ class ProfileRevisionTest(unittest.TestCase):
         threading.Timer(0.3, self.server.reload).start()
         poll_until(self.app, "profile", seconds=15)
         self.assertNotEqual(self.app.profile["revision"], revision, "the app took the new profile")
+
+
+class SettingsAndAboutTest(unittest.TestCase):
+    """The server's sections of the app's Settings and About: the settings it declares, their values
+    read and set with the device's token, a value it can't take refused in words, and each setting's
+    effect; and its version and users in About."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="example-server-")
+        self.state = Path(self.dir.name) / "state"
+        self.server = server.ExampleServer(HOST, HOST, 0, self.state, wait_s=2, users=["user1", "user2"]).start()
+        self.app = client.App(HOST, self.server.port)
+        self.assertEqual(self.app.pair(self.server.new_code("user1")).status, 201)
+
+    def tearDown(self):
+        self.server.stop()
+        self.dir.cleanup()
+
+    def values(self) -> client.Answer:
+        return self.app.get(server.SETTINGS_PATH)
+
+    def change(self, doc: object) -> client.Answer:
+        return self.app.post_json(server.SETTINGS_PATH, doc)
+
+    def test_the_profile_declares_its_settings_and_about(self):
+        settings = self.app.profile["settings"]
+        self.assertEqual(settings["values"], server.SETTINGS_PATH)
+        self.assertEqual([s["id"] for s in settings["items"]], ["home-context", "code-life"])
+        self.assertNotIn("path", settings)
+        about = self.app.profile["about"]["items"]
+        self.assertIn({"label": "Version", "value": server.VERSION}, about)
+        self.assertIn({"label": "Users", "value": "user1, user2"}, about)
+
+    def test_the_values_are_read_and_set_and_kept(self):
+        self.assertEqual(self.values().json(), {"ok": True, "values": {"home-context": True, "code-life": "5"}})
+        answer = self.change({"id": "code-life", "value": "15"})
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.json()["values"]["code-life"], "15")
+        self.assertEqual(self.server.code_life_s, 900)
+        before = time.monotonic()
+        self.server.new_code("user2")
+        self.assertAlmostEqual(self.server.codes["user2"]._until - before, 900, delta=5, msg="a new code lasts 15 minutes")
+        self.server.stop()
+        again = server.ExampleServer(HOST, HOST, 0, self.state, wait_s=2, users=["user1", "user2"]).start()
+        try:
+            self.assertEqual(again.settings.values()["code-life"], "15", "the values are kept across a restart")
+        finally:
+            again.stop()
+            self.server = server.ExampleServer(HOST, HOST, 0, self.state, wait_s=2).start()
+
+    def test_home_shows_whose_it_is_only_while_the_setting_is_on(self):
+        cookie = {"Cookie": f"{server.DEVICE_COOKIE}={self.app.token}"}
+        home = lambda: client.request(HOST, self.server.port, self.server.pin, "GET", "/home", headers=cookie).body
+        self.assertIn(b"This is user1's Home.", home())
+        self.assertEqual(self.change({"id": "home-context", "value": False}).status, 200)
+        self.assertNotIn(b"user1's Home", home())
+
+    def test_a_value_the_server_cant_take_is_refused_in_words_and_nothing_changes(self):
+        for doc, words in (({"id": "code-life", "value": "7"}, "is one of: 5 minutes, 15 minutes"),
+                           ({"id": "home-context", "value": "yes"}, "is on or off"),
+                           ({"id": "volume", "value": True}, "There's no setting volume"),
+                           ({"id": "code-life"}, "Send one setting")):
+            answer = self.change(doc)
+            self.assertEqual(answer.status, 400, doc)
+            self.assertIn(words, answer.json()["error"], doc)
+        self.assertEqual(self.values().json()["values"], {"home-context": True, "code-life": "5"})
+
+    def test_the_values_need_the_devices_token(self):
+        stranger = client.request(HOST, self.server.port, self.server.pin, "GET", server.SETTINGS_PATH)
+        self.assertEqual(stranger.status, 401)
+        body = json.dumps({"id": "code-life", "value": "30"}).encode()
+        posted = client.request(HOST, self.server.port, self.server.pin, "POST", server.SETTINGS_PATH, body,
+                                {"Content-Type": "application/json"})
+        self.assertEqual(posted.status, 401)
+        self.assertEqual(self.values().json()["values"]["code-life"], "5")
 
 
 def png(modules: list[list[bool]], scale: int = 8, border: int = 4) -> bytes:
