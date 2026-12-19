@@ -16,6 +16,14 @@ key.
   - With `--http-port`, the page is also served over plain http, for a browser. That door serves
     the page alone; the app always uses https.
   - The code is kept in memory, and shown only on the page: it's never logged or written down.
+- **Pairing as a user,** when its config lists users (`config.json`, user1 and user2 by default).
+  - The page shows a QR and a code for each user.
+  - A device paired with a user's code is that user's. The server keeps the user with the
+    device's pairing, and gives it a profile whose Home is `/home?user=<name>`.
+  - Home says whose context it shows. The server takes the user from the pairing, never from the
+    address, so a device that edits the address still sees its own user's Home.
+  - A wrong code counts against every user's code. A config with no users gives one code, which
+    pairs any device.
 - **Pairing,** at `/.well-known/viewer/pair`, with the code the page shows. The code is good once,
   for 5 minutes, and ends after 5 wrong tries. It keeps each device by its token's hash, never the
   token.
@@ -56,17 +64,19 @@ Some of its tests ask for more, and are skipped, saying why, without it:
 
 ## Running it
 
-    python3 example/server.py --name <its name on your network> --listen :: --port 8443 [--http-port 8080]
+    python3 example/server.py --name <its name on your network> --listen :: --port 8443 [--http-port 8080] \
+        [--config FILE]
 
-`--listen ::` takes IPv6 and IPv4 alike. On ports 443 and 80, the name typed needs no port. A
-command that fails on its terminal is said there, and the server goes on.
+`--listen ::` takes IPv6 and IPv4 alike. On ports 443 and 80, the name typed needs no port.
+`--config` names its config, `config.json` beside the server by default. A command that fails on
+its terminal is said there, and the server goes on.
 
 Its terminal says where the pairing page is, such as `https://example.org:8443/`. The page shows
 the code; the terminal never does. Then it takes commands on its terminal:
 
 | command | does |
 |---|---|
-| `code` | makes a new pairing code, and the page shows it |
+| `code` | makes a new pairing code, the first user's when it has users, and the page shows it |
 | `devices` | lists the paired devices |
 | `show <device> <button> [path]` | shows a page on a device |
 | `say <device> <text>` | says a line on a device |

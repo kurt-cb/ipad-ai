@@ -376,6 +376,11 @@ class PairingPageTest(unittest.TestCase):
         on_443 = server.ExampleServer("example.org", HOST, 0)
         on_443.port = 443
         self.assertEqual(on_443.qr_text("482913"), "example.org 482913", "no port when it's 443")
+        by_address = server.ExampleServer("2001:db8::10", HOST, 0)
+        by_address.port = 8443
+        self.assertEqual(by_address.qr_text("482913"), "[2001:db8::10]:8443 482913", "an IPv6 address in brackets")
+        by_address.port = 443
+        self.assertEqual(by_address.typed_name(), "[2001:db8::10]")
 
     def test_a_qr_scanner_reads_the_name_and_the_code(self):
         decoder = shutil.which("zbarimg")
@@ -397,6 +402,11 @@ class PairingPageTest(unittest.TestCase):
         state = self.tls(server.PAIRING_STATE).json()
         self.assertEqual(state["left_s"], 0, "the page learns the code was used")
         self.assertNotIn("code", json.dumps(state), "the state never holds the code")
+        shown = self.code_on(self.tls("/").body)
+        for said in (json.dumps(state), json.dumps(self.tls(server.PAIRING_STATE).json())):
+            self.assertNotIn(first, said)
+            self.assertNotIn(shown, said)
+            self.assertNotRegex(said, r"[0-9]{6}", "no code's digits, under any key")
         second = self.code_on(self.tls("/").body)
         self.assertNotEqual(second, first)
         self.assertGreater(self.tls(server.PAIRING_STATE).json()["generation"], generation)
@@ -434,6 +444,96 @@ class PairingPageTest(unittest.TestCase):
             code = self.server.new_code()
             self.tls("/")
         self.assertNotIn(code, "\n".join(logged.output))
+
+
+class UserPairingTest(unittest.TestCase):
+    """Pairing as one of the users the config lists: a code per user on the page, the user kept with
+    the device's pairing, and its Home showing that user's context whatever its address asks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.state = tempfile.TemporaryDirectory(prefix="example-server-")
+        cls.users = server.load_config(server.HERE / "config.json")["users"]
+        cls.server = server.ExampleServer(HOST, HOST, 0, Path(cls.state.name), wait_s=2, users=cls.users).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.state.cleanup()
+
+    def tls(self, path: str, headers: dict | None = None) -> client.Answer:
+        return client.request(HOST, self.server.port, self.server.pin, "GET", path, headers=headers)
+
+    def codes(self) -> dict[str, str]:
+        """Each user's code, as the pairing page shows it."""
+        page = self.tls("/").body.decode()
+        found = re.findall(r'<h2>Pair as ([^<]+)</h2>.*?class="typed code">([0-9]{3}) ([0-9]{3})<', page, re.S)
+        return {user: a + b for user, a, b in found}
+
+    def paired_as(self, user: str) -> client.App:
+        app = client.App(HOST, self.server.port)
+        self.assertEqual(app.pair(self.codes()[user]).status, 201)
+        return app
+
+    def home(self, app: client.App, path: str) -> str:
+        return self.tls(path, {"Cookie": f"{server.DEVICE_COOKIE}={app.token}"}).body.decode()
+
+    def test_the_users_are_the_configs_and_named_nowhere_in_the_code(self):
+        self.assertEqual(self.users, ["user1", "user2"], "the example's config lists user1 and user2")
+        for name in self.users:
+            self.assertNotIn(name, (server.HERE / "server.py").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d, "config.json")
+            config.write_text(json.dumps({"users": ["visitor"]}))
+            self.assertEqual(server.load_config(config)["users"], ["visitor"])
+            self.assertEqual(server.load_config(Path(d, "none.json")), {}, "no config, no users")
+        with self.assertRaises(ValueError):
+            server.ExampleServer(HOST, HOST, 0, users=["not a name"])
+
+    def test_the_page_shows_a_qr_and_a_code_for_each_user(self):
+        page = self.tls("/").body.decode()
+        codes = self.codes()
+        self.assertEqual(sorted(codes), self.users)
+        self.assertEqual(len(set(codes.values())), len(codes), "each user has a code of their own")
+        for code in codes.values():
+            self.assertIn(server.qr_svg(server.qr_modules(self.server.qr_text(code))), page)
+
+    def test_a_device_is_the_user_whose_code_it_paired_with(self):
+        app = self.paired_as("user2")
+        self.assertEqual(app.device["user"], "user2")
+        self.assertEqual(app.button("home")["path"], "/home?user=user2")
+        self.assertEqual(app.get(f"{client.WELL_KNOWN}/profile").json()["profile"], app.profile)
+        self.assertIn("This is user2's Home.", self.home(app, "/home?user=user2"))
+        self.assertIn(app.device["id"], {d["id"] for d in self.server.devices.listed() if d.get("user") == "user2"})
+
+    def test_the_address_cant_change_whose_context_it_is(self):
+        app = self.paired_as("user1")
+        for path in ("/home?user=user2", "/home", "/home?user=user1&user=user2"):
+            page = self.home(app, path)
+            self.assertIn("This is user1's Home.", page, path)
+            self.assertNotIn("user2's Home", page, path)
+
+    def test_a_used_code_is_renewed_and_the_other_users_stays(self):
+        before = self.codes()
+        self.paired_as("user1")
+        each = self.tls(server.PAIRING_STATE).json()["each_left_s"]
+        self.assertEqual(each[self.users.index("user1")], 0, "the page learns user1's code was used")
+        self.assertGreater(each[self.users.index("user2")], 0)
+        after = self.codes()
+        self.assertNotEqual(after["user1"], before["user1"])
+        self.assertEqual(after["user2"], before["user2"])
+        state = json.dumps(self.tls(server.PAIRING_STATE).json())
+        self.assertNotRegex(state, r"[0-9]{6}", "the state never holds a code")
+
+    def test_a_wrong_code_counts_against_every_users_code(self):
+        codes = self.codes()
+        wrong = next(f"{n:06d}" for n in range(10 ** 6) if f"{n:06d}" not in codes.values())
+        answer = client.App(HOST, self.server.port).pair(wrong)
+        self.assertEqual(answer.status, 403)
+        self.assertIn("tries left", answer.json()["error"])
+        self.assertEqual({u: self.server.codes[u]._wrong for u in self.users}, {u: 1 for u in self.users})
+        for user in self.users:
+            self.server.new_code(user)
 
 
 def png(modules: list[list[bool]], scale: int = 8, border: int = 4) -> bytes:

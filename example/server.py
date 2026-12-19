@@ -2,7 +2,9 @@
 
 It serves, over TLS with a key of its own:
 - its pairing page at /, showing its name and a 6-digit code as text and as a QR; with --http-port
-  the page is also served over plain http, for browsers;
+  the page is also served over plain http, for browsers. When its config lists users, the page
+  shows one code per user, and a device paired with a user's code is that user's, its Home showing
+  that user's context;
 - pairing under /.well-known/viewer/, with the code the page shows;
 - a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
 - the pages those buttons show, to the paired app alone, and their icons;
@@ -11,7 +13,8 @@ It serves, over TLS with a key of its own:
 
 Run it, and type commands for the paired app on its terminal:
 
-    python3 server.py [--name NAME] [--listen ADDRESS] [--port N] [--http-port N] [--state DIR]
+    python3 server.py [--name NAME] [--listen ADDRESS] [--port N] [--http-port N] [--config FILE]
+                      [--state DIR]
                       [--voice auto|chime|piper|cloud] [--ears auto|none|vosk|cloud]
                       [--piper-voice FILE] [--vosk-model DIR]
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import hmac
 import html
@@ -72,6 +76,8 @@ PAGES = {"/home": "index.html", "/pictures": "pictures.html", "/about": "about.h
 PAIRING_PAGE = "/"
 PAIRING_STATE = "/pairing-state"
 DEVICE_COOKIE = "example_device"
+CONTEXT_MARK = "<!-- the device's context -->"
+USER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
 TURN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 EPOCH_AFTER = re.compile(r"^[0-9]{1,18}$")
@@ -149,10 +155,13 @@ class Devices:
         tmp.write_text(json.dumps(self._by_hash, indent=1))
         tmp.replace(self._file)
 
-    def add(self, name: str, kind: str) -> tuple[dict, str]:
+    def add(self, name: str, kind: str, user: str | None = None) -> tuple[dict, str]:
+        """A newly paired device, and its token. A device paired with a user's code keeps that user."""
         token = secrets.token_urlsafe(32)
         now = _utc()
         device = {"id": secrets.token_hex(8), "name": name, "kind": kind, "paired_at": now, "last_seen": now}
+        if user:
+            device["user"] = user
         with self._lock:
             self._by_hash[_hash(token)] = device
             self._save()
@@ -218,27 +227,29 @@ class Code:
             left = self._until - time.monotonic() if self._code is not None else 0.0
             return self.generation, max(0.0, left)
 
-    def redeem(self, typed: object) -> None:
-        if not isinstance(typed, str) or not re.fullmatch(r"[0-9 -]{6,20}", typed.strip()):
-            raise Refusal(400, "Send the code the server shows, as {\"code\": \"482913\"}.")
-        digits = re.sub(r"[ -]", "", typed.strip())
+    def take(self, digits: str) -> bool:
+        """Whether `digits` is this code while it's good; a code taken is used up."""
         with self._lock:
             if self._code is None or time.monotonic() > self._until:
                 self._code = None
-                raise Refusal(410, "There's no pairing code on the server just now: it was used, or it ended.",
-                              "Make a new code on the server's screen, and type that.")
+                return False
             if hmac.compare_digest(digits, self._code):
                 self._code = None
-                return
+                return True
+            return False
+
+    def miss(self) -> int | None:
+        """A wrong code was typed: the tries this code has left, 0 when it has just ended, or None when
+        no code is out."""
+        with self._lock:
+            if self._code is None or time.monotonic() > self._until:
+                self._code = None
+                return None
             self._wrong += 1
             left = MAX_WRONG - self._wrong
             if left <= 0:
                 self._code = None
-                raise Refusal(410, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes "
-                                   f"the code ends, and it has.", "Make a new code on the server's screen.")
-            raise Refusal(403, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes the "
-                               f"code ends: {left} {'try' if left == 1 else 'tries'} left.",
-                          "Type the 6-digit code the server shows beside its name.")
+            return max(0, left)
 
 
 class Channel:
@@ -267,7 +278,7 @@ class ExampleServer:
 
     def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
                  state: Path | None = None, voice=None, ears=None, wait_s: int = 25,
-                 code_life_s: float = CODE_LIFE_S, http_port: int | None = None):
+                 code_life_s: float = CODE_LIFE_S, http_port: int | None = None, users: list[str] | None = None):
         self.name = name
         self.listen = listen
         self.wanted_port = port
@@ -280,7 +291,12 @@ class ExampleServer:
         self.wait_s = wait_s
         self.profile = make_profile(wait_s)
         self.epoch = secrets.token_hex(4)
-        self.code = Code(code_life_s)
+        # The users a device can pair as, from the config; with none, one code pairs any device.
+        self.users = list(users or [])
+        for user in self.users:
+            if not USER_NAME.fullmatch(user):
+                raise ValueError(f"A user's name is letters, digits, - and _, up to 32: not {user[:40]!r}.")
+        self.codes: dict[str | None, Code] = {user: Code(code_life_s) for user in (self.users or [None])}
         self.devices: Devices | None = None
         self.pin = ""
         self.port = 0
@@ -334,37 +350,95 @@ class ExampleServer:
                 door.server_close()
 
     def typed_name(self) -> str:
-        """What a person types into the app: the server's name, with its port unless it's 443."""
-        return self.name if self.port == 443 else f"{self.name}:{self.port}"
+        """What a person types into the app: the server's name, with its port unless it's 443. An IPv6
+        address is written in brackets."""
+        host = f"[{self.name}]" if ":" in self.name else self.name
+        return host if self.port == 443 else f"{host}:{self.port}"
+
+    @property
+    def code(self) -> Code:
+        """The first code: with no users, the one code."""
+        return next(iter(self.codes.values()))
 
     def pairing_urls(self) -> list[str]:
         """Where a browser finds the pairing page."""
         urls = [f"https://{self.typed_name()}/"]
         if self._plain:
-            urls.append(f"http://{self.name}/" if self.http_port == 80 else f"http://{self.name}:{self.http_port}/")
+            host = f"[{self.name}]" if ":" in self.name else self.name
+            urls.append(f"http://{host}/" if self.http_port == 80 else f"http://{host}:{self.http_port}/")
         return urls
 
-    def new_code(self) -> str:
-        """A new pairing code, shown on the pairing page. The code itself is never logged."""
-        code = self.code.new()
+    def new_code(self, user: str | None = None) -> str:
+        """A new pairing code, for a user when the server has users, shown on the pairing page. The
+        code itself is never logged."""
+        code = (self.codes[user] if user in self.codes else self.code).new()
         log.info("A new pairing code is on the pairing page: %s", ", ".join(self.pairing_urls()))
         return code
+
+    def redeem(self, typed: object) -> str | None:
+        """The user a typed code pairs as, None when the server has no users; or its refusal. A wrong
+        code counts against every code that's out."""
+        if not isinstance(typed, str) or not re.fullmatch(r"[0-9 -]{6,20}", typed.strip()):
+            raise Refusal(400, "Send the code the server shows, as {\"code\": \"482913\"}.")
+        digits = re.sub(r"[ -]", "", typed.strip())
+        for user, code in self.codes.items():
+            if code.take(digits):
+                return user
+        left = [n for n in (code.miss() for code in self.codes.values()) if n is not None]
+        if not left:
+            raise Refusal(410, "There's no pairing code on the server just now: it was used, or it ended.",
+                          "Open the server's pairing page for a new code, and type that.")
+        most = max(left)
+        if most == 0:
+            raise Refusal(410, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes "
+                               f"the code ends, and it has.", "Open the server's pairing page for a new code.")
+        raise Refusal(403, f"That isn't the code the server shows. After {MAX_WRONG} wrong codes the "
+                           f"code ends: {most} {'try' if most == 1 else 'tries'} left.",
+                      "Type the 6-digit code the server shows beside its name.")
+
+    def profile_for(self, device: dict) -> dict:
+        """The profile a device is given: when it paired as a user, its Home asks for that user's page.
+        The page itself is answered from the pairing, never the address."""
+        user = device.get("user")
+        if not user:
+            return self.profile
+        profile = copy.deepcopy(self.profile)
+        for button in profile["buttons"]:
+            if button["id"] == "home":
+                button["path"] = f"/home?user={urllib.parse.quote(user)}"
+        return profile
+
+    def page_for(self, path: str, device: dict) -> bytes:
+        """One of the app's pages, for a paired device. Home says whose context it shows: the user the
+        device paired as."""
+        page = (HERE / "pages" / PAGES[path]).read_text(encoding="utf-8")
+        user = device.get("user")
+        if path == "/home" and user:
+            context = (f'<p id="context">This is {html.escape(user)}\'s Home. The server knows it from this '
+                       f"device's pairing, not from the page's address.</p>")
+            page = page.replace(CONTEXT_MARK, context)
+        return page.encode()
 
     def qr_text(self, code: str) -> str:
         """What the pairing page's QR holds, as the design says: `<name>[:port] <6 digits>`."""
         return f"{self.typed_name()} {code}"
 
     def pairing_page(self) -> bytes:
-        """The pairing page: the server's name and its current code, as text and as a QR."""
-        code, left, generation = self.code.shown()
+        """The pairing page: the server's name and its current codes, one per user when it has users,
+        each as text and as a QR."""
+        shown = [(user, *code.shown()) for user, code in self.codes.items()]
+        blocks = "\n".join(PAIRING_BLOCK.substitute(
+            heading=f"<h2>Pair as {html.escape(user)}</h2>" if user else "",
+            qr=qr_svg(qr_modules(self.qr_text(code))), name=html.escape(self.typed_name()),
+            code=f"{code[:3]} {code[3:]}", left=left_words(left)) for user, code, left, _ in shown)
         page = Template((HERE / "pages" / "pairing.html").read_text(encoding="utf-8"))
-        return page.substitute(qr=qr_svg(qr_modules(self.qr_text(code))), name=html.escape(self.typed_name()),
-                               code=f"{code[:3]} {code[3:]}", left=left_words(left),
-                               generation=generation).encode()
+        return page.substitute(pairs=blocks, generation=sum(g for *_, g in shown)).encode()
 
     def pairing_state(self) -> dict:
-        generation, left = self.code.state()
-        return {"generation": generation, "left_s": int(left)}
+        """Which codes are out, and each one's seconds left. Never a code."""
+        states = [code.state() for code in self.codes.values()]
+        each = [int(left) for _, left in states]
+        return {"generation": sum(g for g, _ in states), "left_s": min(each), "each_left_s": each}
 
     def remove(self, device_id: str) -> bool:
         """Remove a paired device: its token is refused from now on, and its channel goes."""
@@ -739,9 +813,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if get and path == PAIRING_STATE:
             return self._json(200, ex.pairing_state())
         if get and path in PAGES:
-            if self._page_device() is None:
+            device = self._page_device()
+            if device is None:
                 return self._send(401, PAGE_REFUSED, "text/html; charset=utf-8")
-            return self._send(200, (HERE / "pages" / PAGES[path]).read_bytes(), "text/html; charset=utf-8")
+            return self._send(200, ex.page_for(path, device), "text/html; charset=utf-8")
         if get and path.startswith("/icons/"):
             return self._icon(path[len("/icons/"):])
         if self.command == "POST" and path == f"{WELL_KNOWN}/pair":
@@ -750,7 +825,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "device": self._device()})
         if get and path == f"{WELL_KNOWN}/profile":
             self._device()
-            return self._json(200, {"ok": True, "profile": ex.profile})
+            return self._json(200, {"ok": True, "profile": ex.profile_for(self._device())})
         if self.command == "GET" and path == CHANNEL:
             device = self._device()
             after = query.get("after")
@@ -791,13 +866,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         doc = self._json_body()
         if not isinstance(doc, dict):
             raise Refusal(400, "Send the code the server shows, as {\"code\": \"482913\"}.")
-        ex.code.redeem(doc.get("code"))
+        user = ex.redeem(doc.get("code"))
         name = doc.get("name") if isinstance(doc.get("name"), str) and doc["name"].strip() else "A device"
         kind = doc.get("kind") if isinstance(doc.get("kind"), str) and re.fullmatch(
             r"[a-z][a-z0-9-]{0,15}", doc["kind"]) else "device"
-        device, token = ex.devices.add(name.strip()[:64], kind)
-        log.info("paired %s (%s) as device %s", device["name"], device["kind"], device["id"])
-        self._json(201, {"ok": True, "device": device, "token": token, "profile": ex.profile})
+        device, token = ex.devices.add(name.strip()[:64], kind, user)
+        log.info("paired %s (%s) as device %s%s", device["name"], device["kind"], device["id"],
+                 f", for {user}" if user else "")
+        self._json(201, {"ok": True, "device": device, "token": token, "profile": ex.profile_for(device)})
 
     def _finish_unread_body(self) -> None:
         """A refused request's unread body is read and dropped, so it never reads as the next request.
@@ -849,6 +925,28 @@ class _PlainHandler(_Handler):
             return self._json(200, ex.pairing_state())
         raise Refusal(404, "Only the pairing page is served over plain http, at /.",
                       "The app talks to this server over https.")
+
+
+PAIRING_BLOCK = Template("""<section>
+$heading
+$qr
+<p>The server's name</p>
+<p class="typed">$name</p>
+<p>The code</p>
+<p class="typed code">$code</p>
+<p>It works once, <span class="left">$left</span>.</p>
+</section>""")
+
+
+def load_config(path: Path) -> dict:
+    """The example's config: the users a device can pair as. A missing file is an empty config."""
+    if not path.exists():
+        return {}
+    config = json.loads(path.read_text(encoding="utf-8"))
+    users = config.get("users", [])
+    if not isinstance(users, list) or not all(isinstance(u, str) for u in users):
+        raise ValueError(f"{path}: users is a list of names.")
+    return config
 
 
 PAGE_REFUSED = (b"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>For the paired app</title>"
@@ -935,6 +1033,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=8443)
     p.add_argument("--http-port", type=int, default=None,
                    help="also serve the pairing page over plain http on this port, for browsers")
+    p.add_argument("--config", type=Path, default=HERE / "config.json",
+                   help="its config: the users a device can pair as (default: config.json beside it)")
     p.add_argument("--state", type=Path, default=HERE / ".state", help="where its key and devices are kept")
     p.add_argument("--voice", choices=["auto", "chime", "piper", "cloud"], default="auto")
     p.add_argument("--ears", choices=["auto", "none", "vosk", "cloud"], default="auto")
@@ -945,8 +1045,11 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     voice, ears = _voice_and_ears(args.voice, args.ears, args.piper_voice, args.vosk_model)
+    users = load_config(args.config).get("users", [])
     server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears,
-                           http_port=args.http_port).start()
+                           http_port=args.http_port, users=users).start()
+    if users:
+        log.info("Its users: %s.", ", ".join(users))
     log.info("Its voice: %s. Its ears: %s.", voice.name, ears.name)
     server.new_code()
     log.info(HELP)
