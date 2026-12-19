@@ -1,6 +1,7 @@
 {
   "viewer": 1,
   "min_app": "1.0.0",
+  "revision": "3f6c2a91d04b7e58",
   "name": "Example Server",
   "icon": "/viewer/icon.png",
   "theme": {
@@ -15,6 +16,7 @@
       "label": "Home",
       "icon": "home",
       "path": "/",
+      "revision": "a41b9c07e2d3",
       "keep": "under",
       "start": true
     },

@@ -135,9 +135,11 @@ The code is the proof that the person can read the server's own screen. The serv
 once for a few minutes, and ends it after a few wrong tries: 5 minutes and 5 tries are a good
 choice.
 
-**At each start, and when the channel says `profile`:**
+**At each start, each return to the foreground, and when the channel says `profile`:**
 - `GET /.well-known/viewer/me` gives `me_answer`.
-- `GET /.well-known/viewer/profile` gives `profile_answer`.
+- `GET /.well-known/viewer/profile` gives `profile_answer`, with the profile's `revision` as its
+  ETag. The app sends the revision it holds as `If-None-Match`, and a server whose profile hasn't
+  changed answers `304`, with no body.
 - A `401` on either means the server no longer knows this device. The app says so, with "Pair
   again".
 - Pairing again replaces the old pairing only once the new one has proved its key and its code.
@@ -182,6 +184,13 @@ Every other path comes from the profile.
     `hold: false`. The target is the server's own name for a robot or an agent.
   - **`action`** tells the server it was pressed, with the `pressed` event, after a yes to
     `confirm` when it asks.
+- **`revision`:** opaque. The server changes it whenever anything in the profile changes.
+  - A page button may carry its own `revision`, which the server changes when that page's content
+    changes.
+  - When the app takes a profile with a new revision, it rebuilds its bar. It reloads each page whose
+    path, settings or own revision changed, and keeps the others as they are.
+  - A server that changes the profile while an app's channel is up sends that app `profile` at once.
+    Without the channel, the app learns of it at its next start or return to the foreground.
 - **Rules the schema can't say,** checked by the tests too:
   - every `id` is unique;
   - at most one button is `under`, and at most one has `start`;
@@ -259,7 +268,7 @@ Bearer.
 | `play` | `audio`, `text`?, `urgency`, `alarm`, `silenceable`, `line`? | plays the line (below) | `play_data`: `played`, `muted` or `failed`, with why |
 | `stop_audio` | | stops what's playing | |
 | `reload` | `button`? | loads that page again, or every page | |
-| `profile` | | asks for the profile again, and applies it | |
+| `profile` | | asks for the profile again, and applies it, as section 2's `revision` says | |
 
 **`play`:**
 - The server decides, line by line and device by device, whether a line is an `alarm`, and whether

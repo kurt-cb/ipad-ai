@@ -722,6 +722,108 @@ class ProxyTest(unittest.TestCase):
                     {"to": "http://host:8000", "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "//x"}]}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 server.check_proxy(bad)
+class ProfileRevisionTest(unittest.TestCase):
+    """The profile's revision: it follows the profile and its pages, a matching If-None-Match is
+    answered 304, the config and pages are read again without a restart, a bad config is kept out,
+    and an app whose channel is up is told at once."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="example-server-")
+        root = Path(self.dir.name)
+        self.pages = root / "pages"
+        shutil.copytree(server.HERE / "pages", self.pages)
+        self.config = root / "config.json"
+        self.config.write_text(json.dumps({"users": []}))
+        self.server = server.ExampleServer(HOST, HOST, 0, root / "state", wait_s=2, config=self.config,
+                                           pages=self.pages).start()
+        self.app = client.App(HOST, self.server.port)
+        self.assertEqual(self.app.pair(self.server.new_code()).status, 201)
+
+    def tearDown(self):
+        self.server.stop()
+        self.dir.cleanup()
+
+    def profile(self, headers: dict | None = None) -> client.Answer:
+        return client.request(HOST, self.server.port, self.server.pin, "GET", f"{client.WELL_KNOWN}/profile",
+                              headers={**self.app._auth(), **(headers or {})})
+
+    def change(self, page: str) -> None:
+        with (self.pages / page).open("a", encoding="utf-8") as f:
+            f.write(f"<!-- changed {time.monotonic_ns()} -->\n")
+
+    def page_revisions(self, profile: dict) -> dict[str, str]:
+        return {b["id"]: b["revision"] for b in profile["buttons"] if b["kind"] == "page"}
+
+    def test_the_revision_follows_the_profile_and_each_page(self):
+        first = self.profile()
+        self.assertEqual(first.status, 200)
+        revision = first.json()["profile"]["revision"]
+        self.assertEqual(first.headers["ETag"], f'"{revision}"')
+        self.assertEqual(self.app.profile["revision"], revision, "pairing gives the same profile")
+        self.assertEqual(self.profile().json()["profile"]["revision"], revision, "nothing changed, no new revision")
+        pages_before = self.page_revisions(first.json()["profile"])
+        self.change("about.html")
+        self.assertTrue(self.server.reload())
+        after = self.profile().json()["profile"]
+        self.assertNotEqual(after["revision"], revision)
+        pages_after = self.page_revisions(after)
+        self.assertNotEqual(pages_after["about"], pages_before["about"])
+        self.assertEqual({k: v for k, v in pages_after.items() if k != "about"},
+                         {k: v for k, v in pages_before.items() if k != "about"}, "the other pages keep theirs")
+
+    def test_a_matching_if_none_match_is_answered_304(self):
+        etag = self.profile().headers["ETag"]
+        for asked in (etag, f"W/{etag}", f'"older", {etag}'):
+            same = self.profile({"If-None-Match": asked})
+            self.assertEqual(same.status, 304, asked)
+            self.assertEqual(same.body, b"")
+            self.assertEqual(same.headers["ETag"], etag)
+        self.assertEqual(self.profile({"If-None-Match": '"older"'}).status, 200)
+        self.change("pictures.html")
+        self.server.reload()
+        newer = self.profile({"If-None-Match": etag})
+        self.assertEqual(newer.status, 200, "a changed profile is sent whole")
+        self.assertNotEqual(newer.headers["ETag"], etag)
+
+    def test_the_config_and_pages_are_read_again_without_a_restart(self):
+        watching = server.ExampleServer(HOST, HOST, 0, Path(self.dir.name) / "state2", wait_s=2,
+                                        config=self.config, pages=self.pages, watch_s=0.1).start()
+        try:
+            self.config.write_text(json.dumps({"users": ["user1", "visitor"]}))
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and watching.users != ["user1", "visitor"]:
+                time.sleep(0.1)
+            self.assertEqual(watching.users, ["user1", "visitor"])
+            page = client.request(HOST, watching.port, watching.pin, "GET", "/").body.decode()
+            self.assertIn("Pair as visitor", page)
+            before = watching.profile_for({})["revision"]
+            self.change("index.html")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and watching.profile_for({})["revision"] == before:
+                time.sleep(0.1)
+            self.assertNotEqual(watching.profile_for({})["revision"], before)
+        finally:
+            watching.stop()
+
+    def test_a_config_that_cant_be_used_is_refused_and_the_one_before_kept(self):
+        self.config.write_text(json.dumps({"users": ["user1"]}))
+        self.assertTrue(self.server.reload())
+        for bad in ("{ not json", json.dumps({"users": ["not a name"]}), json.dumps({"users": ["user1", "user1"]}),
+                    json.dumps({"users": "user1"})):
+            self.config.write_text(bad)
+            with self.assertLogs("example", "WARNING") as logged:
+                self.assertFalse(self.server.reload(), bad)
+            self.assertIn("the one before is kept", logged.output[0])
+            self.assertEqual(self.server.users, ["user1"], bad)
+
+    def test_an_app_whose_channel_is_up_is_told_at_once(self):
+        self.app.hello()
+        self.app.poll()
+        revision = self.app.profile["revision"]
+        self.change("about.html")
+        threading.Timer(0.3, self.server.reload).start()
+        poll_until(self.app, "profile", seconds=15)
+        self.assertNotEqual(self.app.profile["revision"], revision, "the app took the new profile")
 
 
 def png(modules: list[list[bool]], scale: int = 8, border: int = 4) -> bytes:

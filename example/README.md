@@ -32,6 +32,12 @@ key.
   - The pages, at `/home`, `/pictures` and `/about`, are the paired app's alone. The profile's
     `device_cookie` gives them the device's token as a cookie, and a page asked for without it is
     refused, with the way to the pairing page.
+- **A profile with a revision,** served with it as its ETag, and answered `304` when the app already
+  holds it. Each page button carries the revision of its page's content.
+  - The server looks at its config and its pages every 2 seconds, and reads them again when one
+    changes, with no restart. A config that can't be used is refused, said on its terminal, and
+    the one before is kept.
+  - Each app whose profile changed and whose channel is up is sent `profile` at once.
 - **The agent channel,** a long poll at `/viewer/channel`. Its agent can show a page on the device
   (`show`) or say a line there (`play`).
 - **The talk path,** at `/viewer/talk`. A turn of the person's voice is heard by its ears, and its

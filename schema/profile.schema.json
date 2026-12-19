@@ -19,6 +19,12 @@
       "$ref": "#/$defs/version",
       "description": "The oldest app version that can use this profile. An older app says the server needs a newer app."
     },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque. The server changes it whenever anything in the profile changes, and serves the profile with it as its ETag. The app takes the profile again when it changes."
+    },
     "name": {
       "type": "string",
       "minLength": 1,
@@ -142,6 +148,12 @@
         "path": {
           "$ref": "#/$defs/path",
           "description": "page: the page it shows first."
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "page: opaque. The server changes it when the page's content changes, so the app reloads that page when it takes a new profile."
         },
         "keep": {
           "enum": [

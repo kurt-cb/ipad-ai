@@ -5,6 +5,8 @@ It serves, over TLS with a key of its own:
   the page is also served over plain http, for browsers. When its config lists users, the page
   shows one code per user, and a device paired with a user's code is that user's, its Home showing
   that user's context;
+- a profile with a revision, served with an ETag: the server reads its config and pages again when
+  they change, without a restart, and tells each app whose channel is up;
 - pairing under /.well-known/viewer/, with the code the page shows;
 - a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
 - the pages those buttons show, to the paired app alone, and their icons;
@@ -83,6 +85,7 @@ MAX_PROXIED_BODY = 64 << 20
 PAIRING_STATE = "/pairing-state"
 DEVICE_COOKIE = "example_device"
 CONTEXT_MARK = "<!-- the device's context -->"
+WATCH_S = 2
 USER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
 TURN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -297,7 +300,8 @@ class ExampleServer:
     def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
                  state: Path | None = None, voice=None, ears=None, wait_s: int = 25,
                  code_life_s: float = CODE_LIFE_S, http_port: int | None = None, users: list[str] | None = None,
-                 proxied: dict | None = None):
+                 proxied: dict | None = None, config: Path | None = None, pages: Path | None = None,
+                 watch_s: float | None = None):
         self.name = name
         self.listen = listen
         self.wanted_port = port
@@ -308,17 +312,24 @@ class ExampleServer:
         self.voice = voice or speech.ChimeVoice()
         self.ears = ears or speech.DeafEars()
         self.wait_s = wait_s
+        self.pages_dir = Path(pages) if pages else HERE / "pages"
+        # The config it was started with, read again when it changes; None for none.
+        self.config_path = Path(config) if config else None
+        # How often it looks for a changed config or page, in seconds; None not to look.
+        self.watch_s = watch_s
+        if proxied is None and self.config_path is not None:
+            proxied = load_config(self.config_path).get("proxy")
         # The server this one fronts, from the config's proxy; None when it serves its own pages.
         self.proxied = check_proxy(proxied) if proxied else None
         self.upstream = proxy.Upstream(self.proxied["to"]) if self.proxied else None
-        self.profile = make_profile(wait_s, self.proxied)
         self.epoch = secrets.token_hex(4)
+        self.code_life_s = code_life_s
         # The users a device can pair as, from the config; with none, one code pairs any device.
-        self.users = list(users or [])
-        for user in self.users:
-            if not USER_NAME.fullmatch(user):
-                raise ValueError(f"A user's name is letters, digits, - and _, up to 32: not {user[:40]!r}.")
+        if self.config_path is not None:
+            users = load_config(self.config_path).get("users", [])
+        self.users = check_users(list(users or []))
         self.codes: dict[str | None, Code] = {user: Code(code_life_s) for user in (self.users or [None])}
+        self.profile = self._read_profile()
         self.devices: Devices | None = None
         self.pin = ""
         self.port = 0
@@ -337,6 +348,7 @@ class ExampleServer:
         self._stopping = False
         self._httpd: _Server | None = None
         self._plain: _Server | None = None
+        self._stop_watching = threading.Event()
 
     # -- life --------------------------------------------------------------------------------------
 
@@ -357,12 +369,15 @@ class ExampleServer:
             self._plain.example = self
             self.http_port = self._plain.server_address[1]
             threading.Thread(target=self._plain.serve_forever, name="example-pairing-page", daemon=True).start()
+        if self.watch_s:
+            threading.Thread(target=self._watch, name="example-watch", daemon=True).start()
         log.info("Example Server on port %d, its key %s", self.port, self.pin)
         log.info("Its pairing page: %s", ", ".join(self.pairing_urls()))
         return self
 
     def stop(self) -> None:
         self._stopping = True
+        self._stop_watching.set()
         for ch in list(self._channels.values()):
             with ch.cond:
                 ch.cond.notify_all()
@@ -429,21 +444,92 @@ class ExampleServer:
                       "Type the 6-digit code the server shows beside its name.")
 
     def profile_for(self, device: dict) -> dict:
-        """The profile a device is given: when it paired as a user, its Home asks for that user's page.
-        The page itself is answered from the pairing, never the address."""
-        user = device.get("user")
-        if not user or self.upstream:
-            return self.profile
+        """The profile a device is given, with its revision: when it paired as a user, its Home asks for
+        that user's page, unless the server fronts another. The page itself is answered from the
+        pairing, never the address."""
         profile = copy.deepcopy(self.profile)
+        user = device.get("user")
+        if user and not self.upstream:
+            for button in profile["buttons"]:
+                if button["id"] == "home":
+                    button["path"] = f"/home?user={urllib.parse.quote(user)}"
+        return revised(profile)
+
+    # -- reading the config and pages again ------------------------------------------------------------
+
+    def _read_profile(self) -> dict:
+        """The profile, each page button carrying the revision of its page's content."""
+        profile = make_profile(self.wait_s, self.proxied)
         for button in profile["buttons"]:
-            if button["id"] == "home":
-                button["path"] = f"/home?user={urllib.parse.quote(user)}"
+            if button["kind"] == "page" and button["path"] in PAGES and not self.upstream:
+                content = (self.pages_dir / PAGES[button["path"]]).read_bytes()
+                button["revision"] = hashlib.sha256(content).hexdigest()[:12]
         return profile
+
+    def _stamps(self) -> dict[str, tuple[int, int]]:
+        """When each watched file last changed, and its size."""
+        files = sorted(self.pages_dir.glob("*.html"))
+        if self.config_path is not None:
+            files.append(self.config_path)
+        stamps = {}
+        for f in files:
+            with contextlib.suppress(OSError):
+                st = f.stat()
+                stamps[str(f)] = (st.st_mtime_ns, st.st_size)
+        return stamps
+
+    def _watch(self) -> None:
+        seen = self._stamps()
+        while not self._stop_watching.wait(self.watch_s):
+            now = self._stamps()
+            if now != seen:
+                seen = now
+                self.reload()
+
+    def reload(self) -> bool:
+        """Take the config and the pages as they are now. A config that can't be used is refused, in
+        words, and the one before is kept. Each app whose profile changed, and whose channel is up,
+        is told at once."""
+        if self.config_path is not None:
+            try:
+                users = check_users(load_config(self.config_path).get("users", []))
+            except (OSError, ValueError) as e:
+                log.warning("The config at %s can't be used, so the one before is kept: %s",
+                            self.config_path, _words(e))
+                return False
+            self._set_users(users)
+        devices = self.devices.listed() if self.devices else []
+        before = {d["id"]: self.profile_for(d)["revision"] for d in devices}
+        self.profile = self._read_profile()
+        told = 0
+        for d in devices:
+            if self.profile_for(d)["revision"] != before[d["id"]] and self._tell(d["id"], "profile"):
+                told += 1
+        log.info("The config and pages were read again. %d app%s told of a new profile.", told,
+                 "" if told == 1 else "s")
+        return True
+
+    def _set_users(self, users: list[str]) -> None:
+        """The users a device can pair as now. A user kept keeps their code."""
+        with self._lock:
+            self.users = users
+            self.codes = {user: self.codes.get(user) or Code(self.code_life_s) for user in (users or [None])}
+
+    def _tell(self, device_id: str, cmd: str) -> bool:
+        """Give a device a command without waiting, when its channel is up and its app does it."""
+        if not self.connected(device_id):
+            return False
+        ch = self.channel(device_id)
+        with ch.cond:
+            if ch.does is not None and cmd not in ch.does:
+                return False
+            self._queue(ch, cmd, {})
+        return True
 
     def page_for(self, path: str, device: dict) -> bytes:
         """One of the app's pages, for a paired device. Home says whose context it shows: the user the
         device paired as."""
-        page = (HERE / "pages" / PAGES[path]).read_text(encoding="utf-8")
+        page = (self.pages_dir / PAGES[path]).read_text(encoding="utf-8")
         user = device.get("user")
         if path == "/home" and user:
             context = (f'<p id="context">This is {html.escape(user)}\'s Home. The server knows it from this '
@@ -463,7 +549,7 @@ class ExampleServer:
             heading=f"<h2>Pair as {html.escape(user)}</h2>" if user else "",
             qr=qr_svg(qr_modules(self.qr_text(code))), name=html.escape(self.typed_name()),
             code=f"{code[:3]} {code[3:]}", left=left_words(left)) for user, code, left, _ in shown)
-        page = Template((HERE / "pages" / "pairing.html").read_text(encoding="utf-8"))
+        page = Template((self.pages_dir / "pairing.html").read_text(encoding="utf-8"))
         return page.substitute(pairs=blocks, generation=sum(g for *_, g in shown)).encode()
 
     def pairing_state(self) -> dict:
@@ -859,7 +945,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "device": self._device()})
         if get and path == f"{WELL_KNOWN}/profile":
             self._device()
-            return self._json(200, {"ok": True, "profile": ex.profile_for(self._device())})
+            profile = ex.profile_for(self._device())
+            etag = f'"{profile["revision"]}"'
+            asked = [t.strip().removeprefix("W/") for t in self.headers.get("If-None-Match", "").split(",")]
+            if etag in asked or "*" in asked:
+                return self._send(304, b"", "application/json", {"ETag": etag})
+            return self._json(200, {"ok": True, "profile": profile}, {"ETag": etag})
         if self.command == "GET" and path == CHANNEL:
             device = self._device()
             after = query.get("after")
@@ -986,6 +1077,23 @@ $qr
 <p class="typed code">$code</p>
 <p>It works once, <span class="left">$left</span>.</p>
 </section>""")
+
+
+def revised(profile: dict) -> dict:
+    """The profile with its revision: a hash of everything else in it, so any change gives another."""
+    body = {k: v for k, v in profile.items() if k != "revision"}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return {**body, "revision": hashlib.sha256(text.encode()).hexdigest()[:16]}
+
+
+def check_users(users: list) -> list[str]:
+    """The config's users, each a name of letters, digits, - and _; or why not."""
+    for user in users:
+        if not isinstance(user, str) or not USER_NAME.fullmatch(user):
+            raise ValueError(f"A user's name is letters, digits, - and _, up to 32: not {str(user)[:40]!r}.")
+    if len(set(users)) != len(users):
+        raise ValueError("A user is listed twice.")
+    return list(users)
 
 
 def load_config(path: Path) -> dict:
@@ -1118,14 +1226,12 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     voice, ears = _voice_and_ears(args.voice, args.ears, args.piper_voice, args.vosk_model)
-    config = load_config(args.config)
-    users = config.get("users", [])
     server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears,
-                           http_port=args.http_port, users=users, proxied=config.get("proxy")).start()
+                           http_port=args.http_port, config=args.config, watch_s=WATCH_S).start()
     if server.upstream:
         log.info("It fronts %s, for the paired app alone.", server.upstream.url)
-    if users:
-        log.info("Its users: %s.", ", ".join(users))
+    if server.users:
+        log.info("Its users: %s.", ", ".join(server.users))
     log.info("Its voice: %s. Its ears: %s.", voice.name, ears.name)
     server.new_code()
     log.info(HELP)
