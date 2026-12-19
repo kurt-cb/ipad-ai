@@ -282,14 +282,18 @@ final class WebPagesTests: XCTestCase {
     }
 
     func testALeftoverStoreDoesntHoldUpTheFirstOpen() async throws {
+        let s = try ExampleServer.numbered(1)
         let defaults = freshDefaults()
         let secrets = MemoryStore()
         let only = try PairingStore(defaults: defaults, secrets: secrets)
             .add(pairing(ServerAddress(host: "127.0.0.1", port: 9), pin: "x", profile: page), token: "EXAMPLE-x").pairing
-        let leftover = UUID()
-        var inUse: WKWebsiteDataStore? = WKWebsiteDataStore(forIdentifier: leftover)
-        _ = await inUse?.httpCookieStore.allCookies()
-        defaults.set([leftover.uuidString], forKey: AppModel.storesToRemoveKey)
+        // The leftover is held by a page loaded in it, which WebKit won't remove a store from.
+        var leftover = pairing(s.address, pin: s.pin, profile: page)
+        leftover.storeId = UUID()
+        var pages: PageHost? = try host(leftover)
+        await pages?.prepared()
+        try await until("the leftover's page loaded") { pages?.loaded.contains("main") == true }
+        defaults.set([leftover.storeId.uuidString], forKey: AppModel.storesToRemoveKey)
 
         let model = AppModel(store: PairingStore(defaults: defaults, secrets: secrets), defaults: defaults, asks: false)
         // The order, not the clock: the pairing is open while the leftover, still held, waits to be removed.
@@ -297,11 +301,12 @@ final class WebPagesTests: XCTestCase {
         XCTAssertEqual(model.openHost?.pairing.id, only.id,
                        "open \(String(describing: model.openHost?.pairing.id)), current \(String(describing: model.store.current)), "
                        + "problems \(model.problems.mapValues(\.words))")
-        XCTAssertTrue(listed(leftover, defaults), "the pairing opened only once the leftover was removed")
-        inUse = nil
+        XCTAssertTrue(listed(leftover.storeId, defaults), "the pairing opened only once the leftover was removed")
+        pages?.close()
+        pages = nil
         model.forget(only.id)
         await model.settled()
-        XCTAssertFalse(listed(leftover, defaults), "the leftover store is removed once it's no longer in use")
+        XCTAssertFalse(listed(leftover.storeId, defaults), "the leftover store is removed once it's no longer in use")
     }
 
     func testAStoreWebKitKeepsIsSaidAndTheNextStartRemovesIt() async throws {
