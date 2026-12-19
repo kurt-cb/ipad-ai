@@ -1,6 +1,7 @@
-# ipad-ai
+# scratchpad-ai
 
 A generic app for tablets and computers that becomes the app of whatever server it pairs with.
+This repository holds it for the iPad, in `app/`, and is to hold its Android twin beside it.
 At pairing, the server gives it a profile: its name, its pages, its buttons, and the features it
 may use. Any server that speaks the same pairing can make the app its own.
 

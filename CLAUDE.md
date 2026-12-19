@@ -1,4 +1,4 @@
-# ipad-ai
+# scratchpad-ai
 
 **This repository is generic only, and public** (the owner's rule, 2026-12-13).
 
