@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -164,6 +165,67 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("it said nothing more", asp.refusal(500, b"<html>").words)
 
 
+class TryingTest(unittest.TestCase):
+    def test_no_answer_is_asked_again_after_a_growing_pause(self):
+        api, waited, failures = FakeApi(profiles=[profile("P2")], holds={"P2": ["C2"]}), [], [2]
+
+        def flaky(method, path, body):
+            if failures[0]:
+                failures[0] -= 1
+                raise asp.Unanswered("it didn't answer within 90 s")
+            return api(method, path, body)
+
+        self.assertEqual(asp.find_or_make_trying(flaky, BUNDLE, MINE, wait=waited.append, now=NOW)["uuid"], "UUID-P2")
+        self.assertEqual(waited, [10, 20])
+
+    def test_a_profile_made_by_a_try_whose_answer_was_lost_is_found_not_made_again(self):
+        api = FakeApi()
+        made = []
+
+        def loses_the_answer(method, path, body):
+            answer = api(method, path, body)
+            if method == "POST" and not made:
+                made.append(answer["data"])
+                api.profiles.append(answer["data"])
+                api.holds[answer["data"]["id"]] = ["C2"]
+                raise asp.Unanswered("it didn't answer within 90 s")
+            return answer
+
+        found = asp.find_or_make_trying(loses_the_answer, BUNDLE, MINE, wait=lambda s: None, now=NOW)
+        self.assertEqual(found["uuid"], "UUID-NEW")
+        self.assertEqual(len(api.posts), 1, "the profile is made once")
+
+    def test_a_refusal_is_said_at_once(self):
+        api = FakeApi(certificates=[])
+        with self.assertRaises(asp.Refused):
+            asp.find_or_make_trying(api, BUNDLE, MINE, wait=lambda s: self.fail("asked again"), now=NOW)
+
+
+class HttpTest(unittest.TestCase):
+    def answer(self, raised):
+        with mock.patch.object(asp.urllib.request, "urlopen", side_effect=raised):
+            return asp.http_api("a-token", timeout=90)("GET", "/v1/certificates", None)
+
+    def http_error(self, code, body=b"{}"):
+        return urllib.error.HTTPError(asp.API, code, "said", {}, io.BytesIO(body))
+
+    def test_no_answer_a_busy_or_failing_server_and_a_broken_connection_are_asked_again(self):
+        for raised, said in ((TimeoutError("timed out"), "it didn't answer within 90 s"),
+                             (self.http_error(503), "it answered 503"),
+                             (self.http_error(429), "it answered 429"),
+                             (urllib.error.URLError("no route"), "it couldn't be reached (no route)"),
+                             (ConnectionResetError("reset"), "the connection broke (reset)")):
+            with self.assertRaises(asp.Unanswered) as e:
+                self.answer(raised)
+            self.assertEqual(str(e.exception), said)
+
+    def test_a_refusal_is_said_in_apples_words(self):
+        body = json.dumps({"errors": [{"detail": "The API key in use does not allow this request"}]}).encode()
+        with self.assertRaises(asp.Refused) as e:
+            self.answer(self.http_error(403, body))
+        self.assertIn("does not allow this request", e.exception.words)
+
+
 class ExpiryTest(unittest.TestCase):
     def test_apples_dates_are_read_with_or_without_a_fraction_and_on_any_python(self):
         self.assertFalse(asp._expired({"expirationDate": "2027-01-01T00:00:00.000+0000"}, NOW))
@@ -201,7 +263,7 @@ class MainTest(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 status = asp.main(["--key", str(Path(d, "k.p8")), "--certificate", str(pem), "--bundle-id", BUNDLE,
                                    "--home", d], sign=sign or (lambda *_: "a-token"),
-                                  connect=lambda bearer: api)
+                                  connect=lambda bearer: api, wait=self.waited.append)
             installed = sorted(str(f.relative_to(d)) for f in Path(d).rglob("*.mobileprovision"))
         return status, out.getvalue(), installed
 
@@ -221,14 +283,29 @@ class MainTest(unittest.TestCase):
         self.assertTrue(out.startswith("::error title=Signing::The job has no App Store Connect key id"))
         self.assertEqual(installed, [])
 
-    def test_any_other_failure_is_said_in_words_with_run_again(self):
-        def times_out(method, path, body):
-            raise TimeoutError("The read operation timed out")
+    def setUp(self):
+        self.waited = []
 
-        status, out, installed = self.run_main(self.KEYS, times_out)
+    def test_no_answer_three_times_is_said_with_the_tries_and_the_last_reason(self):
+        def never(method, path, body):
+            raise asp.Unanswered("it didn't answer within 90 s")
+
+        status, out, installed = self.run_main(self.KEYS, never)
         self.assertEqual(status, 1)
-        self.assertIn("::error title=Signing::The App Store profile couldn't be found or made: TimeoutError: "
-                      "The read operation timed out. Run this job again.", out)
+        self.assertIn("::error title=Signing::App Store Connect didn't answer the job, in 3 tries: on the last, "
+                      "it didn't answer within 90 s. Run this job again later", out)
+        self.assertEqual(self.waited, [10, 20])
+        self.assertNotIn("PROFILE_", out)
+
+    def test_any_other_failure_is_said_in_words_with_run_again(self):
+        def breaks(method, path, body):
+            raise KeyError("profileContent")
+
+        status, out, installed = self.run_main(self.KEYS, breaks)
+        self.assertEqual(status, 1)
+        self.assertIn("::error title=Signing::The App Store profile couldn't be found or made: KeyError: "
+                      "'profileContent'. Run this job again.", out)
+        self.assertEqual(self.waited, [], "only no answer is asked again")
         self.assertNotIn("PROFILE_", out)
 
     def test_a_key_openssl_cant_read_is_said(self):

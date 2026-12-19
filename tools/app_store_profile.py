@@ -33,12 +33,20 @@ from pathlib import Path
 from typing import Callable
 
 API = "https://api.appstoreconnect.apple.com"
+# How long one answer may take, and how many times the job asks before it says App Store Connect
+# didn't answer.
+READ_TIMEOUT_S = 90
+TRIES = 3
 PROFILE_TYPE = "IOS_APP_STORE"
 DISTRIBUTION_TYPES = "DISTRIBUTION,IOS_DISTRIBUTION"
 # Where Xcode reads installed profiles: the first since Xcode 16, the second before it.
 PROFILE_FOLDERS = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
 
 Api = Callable[[str, str, "dict | None"], dict]
+
+
+class Unanswered(Exception):
+    """App Store Connect didn't answer, or said it couldn't just now: worth asking again."""
 
 
 class Refused(Exception):
@@ -86,8 +94,9 @@ def token(key_path: Path, key_id: str, issuer: str, now: float | None = None) ->
     return f"{signing_input}.{_b64url(raw_signature(der))}"
 
 
-def http_api(bearer: str) -> Api:
-    """The API, asked over HTTPS. A refusal is raised in Apple's own words."""
+def http_api(bearer: str, timeout: float = READ_TIMEOUT_S) -> Api:
+    """The API, asked over HTTPS. A refusal is raised in Apple's own words; no answer, or a busy or
+    failing server, is raised as Unanswered."""
 
     def ask(method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
@@ -96,12 +105,18 @@ def http_api(bearer: str) -> Api:
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(request, timeout=60) as answer:
+            with urllib.request.urlopen(request, timeout=timeout) as answer:
                 return json.load(answer)
         except urllib.error.HTTPError as e:
+            if e.code == 429 or e.code >= 500:
+                raise Unanswered(f"it answered {e.code}") from None
             raise refusal(e.code, e.read()) from None
         except urllib.error.URLError as e:
-            raise Refused(f"App Store Connect couldn't be reached: {e.reason}.", "Run this job again.") from None
+            raise Unanswered(f"it couldn't be reached ({e.reason})") from None
+        except TimeoutError:
+            raise Unanswered(f"it didn't answer within {timeout:.0f} s") from None
+        except ConnectionError as e:
+            raise Unanswered(f"the connection broke ({e})") from None
 
     return ask
 
@@ -201,6 +216,23 @@ def find_or_make(api: Api, bundle: str, certificate: bytes, now: dt.datetime | N
     return made["data"]["attributes"]
 
 
+def find_or_make_trying(api: Api, bundle: str, certificate: bytes, tries: int = TRIES,
+                        wait: Callable[[float], None] = time.sleep, now: dt.datetime | None = None) -> dict:
+    """find_or_make, asked again after a growing pause when App Store Connect doesn't answer. Each try
+    starts by listing, so a profile that a try made before its answer was lost is found, not made
+    twice."""
+    for attempt in range(1, tries + 1):
+        try:
+            return find_or_make(api, bundle, certificate, now)
+        except Unanswered as e:
+            if attempt == tries:
+                raise Refused(f"App Store Connect didn't answer the job, in {tries} tries: on the last, {e}.",
+                              "Run this job again later: Apple's API may be slow or down just now "
+                              "(https://developer.apple.com/system-status/).") from None
+            wait(10 * 2 ** (attempt - 1))
+    raise AssertionError("not reached")
+
+
 def install(attributes: dict, home: Path) -> list[Path]:
     """Write the profile where Xcode reads it. Returns the files written."""
     content = base64.b64decode(attributes["profileContent"])
@@ -214,7 +246,7 @@ def install(attributes: dict, home: Path) -> list[Path]:
 
 
 def main(argv: list[str] | None = None, sign: Callable[[Path, str, str], str] = token,
-         connect: Callable[[str], Api] = http_api) -> int:
+         connect: Callable[[str], Api] = http_api, wait: Callable[[float], None] = time.sleep) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--key", type=Path, required=True, help="the App Store Connect API key (.p8)")
     p.add_argument("--certificate", type=Path, required=True, help="the distribution certificate, as PEM")
@@ -233,7 +265,8 @@ def main(argv: list[str] | None = None, sign: Callable[[Path, str, str], str] = 
             raise Refused("The App Store Connect key couldn't sign a request.",
                           "The secret ASC_KEY_P8 must be the key's whole text, its BEGIN and END lines "
                           "included.") from None
-        attributes = find_or_make(connect(bearer), args.bundle_id, certificate_der(args.certificate.read_text()))
+        attributes = find_or_make_trying(connect(bearer), args.bundle_id, certificate_der(args.certificate.read_text()),
+                                         wait=wait)
         install(attributes, args.home)
     except Refused as e:
         print(f"::error title=Signing::{e.words} {e.fix}")

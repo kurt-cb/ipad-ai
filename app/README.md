@@ -83,6 +83,8 @@ simulator's tests pass (the `testflight` job):
   key:
   - it uses an active profile for the bundle id that holds the certificate;
   - otherwise it makes one, and changes nothing else in the account;
+  - when App Store Connect doesn't answer within 90 s, or says it's busy, it asks again, up to 3
+    times, after 10 s and then 20 s. Each try starts by listing, so a profile isn't made twice;
   - no development certificate is ever needed.
 
   The key's role must allow it to make profiles, as Admin does.
