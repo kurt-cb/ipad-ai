@@ -104,6 +104,12 @@
           "minLength": 1,
           "maxLength": 64
         },
+        "user": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "The user this device was paired as, when the server pairs devices as users. The app keeps one pairing for each server key and user."
+        },
         "kind": {
           "type": "string"
         },

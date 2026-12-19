@@ -36,8 +36,11 @@ made-up servers. This document says what they mean and why.
 - The app holds as many pairings as the person makes. It asks which to open when it starts, or
   opens the only one.
 - A switch button on the bar moves to another pairing at any time.
+- **A pairing is the server's key and its user together.** A server that pairs devices as users
+  says which in `pair_answer`'s `device.user`. One device paired with one server as two users holds
+  two pairings, each in the list, and the switch moves between them.
 - Each pairing has its own key, token, profile, cookies and web storage. A page of one server never
-  sees another's.
+  sees another's, and one user's pages never see another user's.
 - **How the iPad keeps them apart:**
   - Each pairing's pages run in a web data store of their own, made with the identifier the pairing
     is given (WebKit's `WKWebsiteDataStore(forIdentifier:)`). Its cookies and web storage stay
@@ -144,9 +147,11 @@ choice.
   again".
 - Pairing again replaces the old pairing only once the new one has proved its key and its code.
   Until then the old one stands.
-  - With the same key, at the same address or a new one, the pairing keeps its web data store.
-  - With another key at the same address, the old pairing goes whole, its store with it, and the
-    app says the server's key changed.
+  - With the same key and the same user, or no user, at the same address or a new one, the
+    pairing keeps its web data store. Only that user's pairing is replaced.
+  - With the same key and another user, it's another pairing, kept beside the first.
+  - With another key at the same address, the old pairings there go whole, their stores with them,
+    and the app says the server's key changed.
 
 **The token:**
 - It goes as `Authorization: Bearer` on the app's own requests.
