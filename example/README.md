@@ -83,6 +83,33 @@ the code; the terminal never does. Then it takes commands on its terminal:
 | `remove <device>` | removes a paired device: its token is refused from then on, and its channel ends |
 | `quit` | stops |
 
+## Fronting another server
+
+With a `proxy` in its config, the server pairs the app, then passes the paired app's requests to
+another web server, so the app shows that server's pages:
+
+    {
+      "proxy": {
+        "to": "http://127.0.0.1:8000",
+        "name": "The fronted server",
+        "buttons": [
+          {"id": "home", "label": "Home", "icon": "home", "path": "/"},
+          {"id": "chart", "label": "Chart", "icon": "chart", "path": "/chart"}
+        ]
+      }
+    }
+
+- Every path that isn't the server's own is passed on. Its own are the pairing page, which moves
+  to `/pair`, `/pairing-state`, `/.well-known/viewer/`, `/icons/` and `/viewer/`.
+- The device's credential is checked first, and never passed on, nor is the device's cookie. A
+  request without it reaches nothing, and gets the way to the pairing page.
+- The profile's name and page buttons are the config's. The device's cookie goes to every path.
+- A redirect to the other server's own address comes back as a path on this one, and a cookie it
+  sets is kept to this one. An answer is passed on as it's read, so a stream of events flows.
+- GET, HEAD and POST are passed on. A WebSocket isn't.
+- If the other server doesn't answer, the page says so in words.
+- The plain-http door still serves the pairing page alone, at `/` and `/pair`.
+
 ## Its voice and its ears
 
 By default the server uses the no-account engines that are installed, and the stand-ins otherwise.

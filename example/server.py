@@ -8,6 +8,8 @@ It serves, over TLS with a key of its own:
 - pairing under /.well-known/viewer/, with the code the page shows;
 - a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
 - the pages those buttons show, to the paired app alone, and their icons;
+- or, with a `proxy` in its config, another server's pages: every path that isn't its own is
+  passed to that server for the paired app alone, and its pairing page moves to /pair;
 - the agent channel, a long poll, by which an agent shows a page or says a line on the device;
 - the talk path, which hears a turn of the person's voice; the agent answers it aloud.
 
@@ -48,6 +50,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import proxy
 import qrcodegen
 import selfsigned
 import speech
@@ -74,6 +77,9 @@ MAX_SOUNDS = 200
 MAX_RESULTS = 200
 PAGES = {"/home": "index.html", "/pictures": "pictures.html", "/about": "about.html"}
 PAIRING_PAGE = "/"
+PROXIED_PAIRING_PAGE = "/pair"
+# A proxied request's body, at most.
+MAX_PROXIED_BODY = 64 << 20
 PAIRING_STATE = "/pairing-state"
 DEVICE_COOKIE = "example_device"
 CONTEXT_MARK = "<!-- the device's context -->"
@@ -103,9 +109,21 @@ class Refusal(Exception):
         return out
 
 
-def make_profile(wait_s: int) -> dict:
+def make_profile(wait_s: int, proxied: dict | None = None) -> dict:
     """Example Server's profile: three pages, given the device's token as a cookie, a talk button,
-    the channel and the voice."""
+    the channel and the voice. Fronting another server, its name and page buttons are the config's,
+    and every path is given the cookie."""
+    profile = _own_profile(wait_s)
+    if proxied:
+        profile["name"] = proxied.get("name", profile["name"])
+        profile["buttons"] = [{"id": b["id"], "kind": "page", "label": b["label"], "icon": b["icon"],
+                               "path": b["path"], **({"start": True} if i == 0 else {})}
+                              for i, b in enumerate(proxied["buttons"])]
+        profile["features"]["device_cookie"]["paths"] = ["/"]
+    return profile
+
+
+def _own_profile(wait_s: int) -> dict:
     return {
         "viewer": 1,
         "min_app": "0.1.0",
@@ -278,7 +296,8 @@ class ExampleServer:
 
     def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
                  state: Path | None = None, voice=None, ears=None, wait_s: int = 25,
-                 code_life_s: float = CODE_LIFE_S, http_port: int | None = None, users: list[str] | None = None):
+                 code_life_s: float = CODE_LIFE_S, http_port: int | None = None, users: list[str] | None = None,
+                 proxied: dict | None = None):
         self.name = name
         self.listen = listen
         self.wanted_port = port
@@ -289,7 +308,10 @@ class ExampleServer:
         self.voice = voice or speech.ChimeVoice()
         self.ears = ears or speech.DeafEars()
         self.wait_s = wait_s
-        self.profile = make_profile(wait_s)
+        # The server this one fronts, from the config's proxy; None when it serves its own pages.
+        self.proxied = check_proxy(proxied) if proxied else None
+        self.upstream = proxy.Upstream(self.proxied["to"]) if self.proxied else None
+        self.profile = make_profile(wait_s, self.proxied)
         self.epoch = secrets.token_hex(4)
         # The users a device can pair as, from the config; with none, one code pairs any device.
         self.users = list(users or [])
@@ -360,9 +382,19 @@ class ExampleServer:
         """The first code: with no users, the one code."""
         return next(iter(self.codes.values()))
 
+    @property
+    def pairing_path(self) -> str:
+        """The pairing page's path: / when the server serves its own pages, /pair when it fronts another."""
+        return PROXIED_PAIRING_PAGE if self.upstream else PAIRING_PAGE
+
+    def owns(self, path: str) -> bool:
+        """Whether a path is this server's own, never passed to the server it fronts."""
+        return (path in (self.pairing_path, PAIRING_STATE) or path.startswith(WELL_KNOWN + "/")
+                or path.startswith("/icons/") or path.startswith("/viewer/"))
+
     def pairing_urls(self) -> list[str]:
         """Where a browser finds the pairing page."""
-        urls = [f"https://{self.typed_name()}/"]
+        urls = [f"https://{self.typed_name()}{self.pairing_path}"]
         if self._plain:
             host = f"[{self.name}]" if ":" in self.name else self.name
             urls.append(f"http://{host}/" if self.http_port == 80 else f"http://{host}:{self.http_port}/")
@@ -400,7 +432,7 @@ class ExampleServer:
         """The profile a device is given: when it paired as a user, its Home asks for that user's page.
         The page itself is answered from the pairing, never the address."""
         user = device.get("user")
-        if not user:
+        if not user or self.upstream:
             return self.profile
         profile = copy.deepcopy(self.profile)
         for button in profile["buttons"]:
@@ -808,14 +840,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         path = url.path
         query = dict(urllib.parse.parse_qsl(url.query))
         get = self.command in ("GET", "HEAD")
-        if get and path == PAIRING_PAGE:
+        if get and path == ex.pairing_path:
             return self._send(200, ex.pairing_page(), "text/html; charset=utf-8")
         if get and path == PAIRING_STATE:
             return self._json(200, ex.pairing_state())
+        if ex.upstream and not ex.owns(path):
+            return self._proxy(ex)
         if get and path in PAGES:
             device = self._page_device()
             if device is None:
-                return self._send(401, PAGE_REFUSED, "text/html; charset=utf-8")
+                return self._send(401, page_refused(ex.pairing_path), "text/html; charset=utf-8")
             return self._send(200, ex.page_for(path, device), "text/html; charset=utf-8")
         if get and path.startswith("/icons/"):
             return self._icon(path[len("/icons/"):])
@@ -846,6 +880,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == CHANNEL:
             raise Refusal(405, "The channel is asked with GET, and told with POST.")
         raise Refusal(404, f"There's nothing at {path[:200]} on this server.")
+
+    def _proxy(self, ex: "ExampleServer") -> None:
+        """Pass the request to the server this one fronts, for a paired device alone. The device's
+        credential is checked here, and never passed on."""
+        if self._page_device() is None:
+            self._finish_unread_body()
+            return self._send(401, page_refused(ex.pairing_path), "text/html; charset=utf-8")
+        if self.command not in ("GET", "HEAD", "POST"):
+            raise Refusal(501, f"This server doesn't pass on {self.command} requests.")
+        body = self._body(MAX_PROXIED_BODY) if self.command == "POST" else None
+        try:
+            ex.upstream.forward(self, self.command, self.path, body, DEVICE_COOKIE)
+        except proxy.Unreachable as e:
+            raise Refusal(502, str(e), "Check that server is running, then load the page again.") from None
 
     def _icon(self, name: str) -> None:
         suffix = Path(name).suffix
@@ -919,7 +967,7 @@ class _PlainHandler(_Handler):
         ex = self.server.example
         path = urllib.parse.urlsplit(self.path).path
         get = self.command in ("GET", "HEAD")
-        if get and path == PAIRING_PAGE:
+        if get and path in (PAIRING_PAGE, ex.pairing_path):
             return self._send(200, ex.pairing_page(), "text/html; charset=utf-8")
         if get and path == PAIRING_STATE:
             return self._json(200, ex.pairing_state())
@@ -949,9 +997,32 @@ def load_config(path: Path) -> dict:
     return config
 
 
-PAGE_REFUSED = (b"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>For the paired app</title>"
-                b"</head><body><p>This page is for the app paired with this server.</p>"
-                b"<p>To pair, open <a href=\"/\">the pairing page</a>.</p></body></html>")
+def page_refused(pairing_path: str) -> bytes:
+    """The page a request without the device's credential gets, with the way to the pairing page."""
+    return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>For the paired app</title>'
+            f"</head><body><p>This page is for the app paired with this server.</p>"
+            f'<p>To pair, open <a href="{pairing_path}">the pairing page</a>.</p></body></html>').encode()
+
+
+def check_proxy(proxied: dict) -> dict:
+    """The config's proxy: the server to front, `to`, its page buttons, and a name; or why not."""
+    if not isinstance(proxied, dict) or not isinstance(proxied.get("to"), str):
+        raise ValueError('The proxy is {"to": "http://host:port", "buttons": [...]}.')
+    proxy.Upstream(proxied["to"])
+    buttons = proxied.get("buttons")
+    if not isinstance(buttons, list) or not 1 <= len(buttons) <= 8:
+        raise ValueError("The proxy's buttons are 1 to 8 page buttons.")
+    for b in buttons:
+        if not (isinstance(b, dict) and re.fullmatch(r"[a-z][a-z0-9-]{0,23}", str(b.get("id", "")))
+                and isinstance(b.get("label"), str) and 1 <= len(b["label"]) <= 16
+                and isinstance(b.get("icon"), str) and b["icon"]
+                and isinstance(b.get("path"), str) and re.fullmatch(r"/(?![/\\])[!-\[\]-~]*", b["path"])):
+            raise ValueError(f"A proxy button is an id, a label of up to 16, an icon and a path: not {str(b)[:80]}.")
+    if len({b["id"] for b in buttons}) != len(buttons):
+        raise ValueError("Two proxy buttons share an id.")
+    if "name" in proxied and not (isinstance(proxied["name"], str) and 1 <= len(proxied["name"]) <= 64):
+        raise ValueError("The proxy's name is up to 64 letters.")
+    return proxied
 
 
 def qr_modules(text: str) -> list[list[bool]]:
@@ -1045,9 +1116,12 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     voice, ears = _voice_and_ears(args.voice, args.ears, args.piper_voice, args.vosk_model)
-    users = load_config(args.config).get("users", [])
+    config = load_config(args.config)
+    users = config.get("users", [])
     server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears,
-                           http_port=args.http_port, users=users).start()
+                           http_port=args.http_port, users=users, proxied=config.get("proxy")).start()
+    if server.upstream:
+        log.info("It fronts %s, for the paired app alone.", server.upstream.url)
     if users:
         log.info("Its users: %s.", ", ".join(users))
     log.info("Its voice: %s. Its ears: %s.", voice.name, ears.name)

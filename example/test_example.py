@@ -536,6 +536,171 @@ class UserPairingTest(unittest.TestCase):
             self.server.new_code(user)
 
 
+class _Upstream(http.server.BaseHTTPRequestHandler):
+    """The server an example fronts, in the test: a page with its own script, a redirect to its own
+    address, a stream, and an echo; each request it's sent is kept."""
+
+    protocol_version = "HTTP/1.1"
+    seen: list = []
+
+    def log_message(self, fmt: str, *args) -> None:
+        pass
+
+    def _answer(self, status: int, body: bytes, kind: str, headers: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.seen.append((self.command, self.path, dict(self.headers)))
+        if self.path == "/":
+            return self._answer(200, b'<!DOCTYPE html><title>Fronted Home</title><script src="/app.js"></script>',
+                                "text/html; charset=utf-8", {"Set-Cookie": "theme=dark; Domain=other.example; Path=/"})
+        if self.path == "/app.js":
+            return self._answer(200, b"document.title = 'run';", "application/javascript")
+        if self.path == "/old":
+            host = self.headers["Host"]
+            return self._answer(302, b"", "text/plain", {"Location": f"http://{host}/chart?x=1"})
+        if self.path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for n in range(3):
+                self.wfile.write(f"data: {n}\n\n".encode())
+                self.wfile.flush()
+            self.close_connection = True
+            return
+        return self._answer(404, b"no", "text/plain")
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.seen.append((self.command, self.path, dict(self.headers)))
+        return self._answer(200, body, "application/octet-stream")
+
+
+class ProxyTest(unittest.TestCase):
+    """Fronting another server: the paired app's requests are passed on, with its credential checked
+    first and never passed on; the example's own paths stay its own; an unpaired request reaches
+    nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.upstream = http.server.ThreadingHTTPServer((HOST, 0), _Upstream)
+        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+        cls.state = tempfile.TemporaryDirectory(prefix="example-server-")
+        cls.proxied = {"to": f"http://{HOST}:{cls.upstream.server_address[1]}", "name": "Fronted",
+                       "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "/"},
+                                   {"id": "chart", "label": "Chart", "icon": "chart", "path": "/chart"}]}
+        cls.server = server.ExampleServer(HOST, HOST, 0, Path(cls.state.name), wait_s=2, http_port=0,
+                                          users=["user1"], proxied=cls.proxied).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.upstream.shutdown()
+        cls.upstream.server_close()
+        cls.state.cleanup()
+
+    def setUp(self):
+        _Upstream.seen.clear()
+
+    def tls(self, method: str, path: str, headers: dict | None = None, body: bytes | None = None) -> client.Answer:
+        return client.request(HOST, self.server.port, self.server.pin, method, path, body, headers)
+
+    def paired(self) -> client.App:
+        page = self.tls("GET", "/pair").body.decode()
+        code = "".join(re.search(r'class="typed code">([0-9]{3}) ([0-9]{3})<', page).groups())
+        app = client.App(HOST, self.server.port)
+        self.assertEqual(app.pair(code).status, 201)
+        _Upstream.seen.clear()
+        return app
+
+    def cookie(self, app: client.App, more: str = "") -> dict:
+        return {"Cookie": f"{more}{server.DEVICE_COOKIE}={app.token}"}
+
+    def test_an_unpaired_request_never_reaches_the_fronted_server(self):
+        for method, path, headers in (("GET", "/", None), ("GET", "/app.js", None), ("GET", "/chart", None),
+                                      ("POST", "/echo", {"Content-Type": "application/json"}),
+                                      ("GET", "/", {"Cookie": f"{server.DEVICE_COOKIE}=not-a-token"}),
+                                      ("GET", "/", {"Authorization": "Bearer not-a-token"})):
+            answer = self.tls(method, path, headers, b"{}" if method == "POST" else None)
+            self.assertEqual(answer.status, 401, path)
+            self.assertIn(b'href="/pair"', answer.body, "the way to the pairing page")
+        self.assertEqual(_Upstream.seen, [])
+
+    def test_the_examples_own_paths_are_never_passed_on(self):
+        app = self.paired()
+        pairing = self.tls("GET", "/pair")
+        self.assertEqual(pairing.status, 200)
+        self.assertIn(b"Pair with Example Server", pairing.body)
+        for path in ("/pairing-state", f"{client.WELL_KNOWN}/me", f"{client.WELL_KNOWN}/profile",
+                     "/icons/go-home.png", "/viewer/nothing-here"):
+            self.tls("GET", path, self.cookie(app) | app._auth())
+        conn = http.client.HTTPConnection(HOST, self.server.http_port, timeout=10)
+        conn.request("GET", "/")
+        plain = conn.getresponse()
+        self.assertEqual((plain.status, b"Pair with Example Server" in plain.read()), (200, True),
+                         "the plain door shows the pairing page at / too")
+        conn.close()
+        self.assertEqual(_Upstream.seen, [])
+
+    def test_a_fronted_page_loads_with_its_own_script_and_never_sees_the_credential(self):
+        app = self.paired()
+        page = self.tls("GET", "/", self.cookie(app, "theme=light; ") | app._auth())
+        self.assertEqual(page.status, 200)
+        self.assertIn(b"<title>Fronted Home</title>", page.body)
+        self.assertEqual(page.headers["Set-Cookie"], "theme=dark; Path=/", "its cookie is kept to this server")
+        script = self.tls("GET", "/app.js", self.cookie(app))
+        self.assertEqual((script.status, script.headers["Content-Type"]), (200, "application/javascript"))
+        self.assertEqual(script.body, b"document.title = 'run';")
+        self.assertEqual([p for _, p, _ in _Upstream.seen], ["/", "/app.js"])
+        for _, _, headers in _Upstream.seen:
+            lower = {k.lower(): v for k, v in headers.items()}
+            self.assertNotIn("authorization", lower)
+            self.assertNotIn(server.DEVICE_COOKIE, lower.get("cookie", ""))
+            self.assertEqual(lower["host"], self.proxied["to"].split("//")[1])
+        self.assertEqual({k.lower(): v for k, v in _Upstream.seen[0][2].items()}["cookie"], "theme=light")
+
+    def test_the_profile_is_the_configs_and_its_redirects_and_streams_stay_here(self):
+        app = self.paired()
+        self.assertEqual(app.profile["name"], "Fronted")
+        self.assertEqual([(b["id"], b["path"]) for b in app.profile["buttons"]], [("home", "/"), ("chart", "/chart")])
+        self.assertEqual(app.profile["features"]["device_cookie"]["paths"], ["/"])
+        self.assertEqual(app.profile["buttons"][0].get("start"), True)
+        moved = self.tls("GET", "/old", self.cookie(app))
+        self.assertEqual((moved.status, moved.headers["Location"]), (302, "/chart?x=1"))
+        stream = self.tls("GET", "/events", self.cookie(app))
+        self.assertEqual(stream.body, b"data: 0\n\ndata: 1\n\ndata: 2\n\n")
+        echoed = self.tls("POST", "/echo", self.cookie(app) | {"Content-Type": "application/octet-stream"}, b"\x00hi")
+        self.assertEqual(echoed.body, b"\x00hi")
+
+    def test_a_fronted_server_that_doesnt_answer_is_said_in_words(self):
+        with tempfile.TemporaryDirectory() as d:
+            gone = server.ExampleServer(HOST, HOST, 0, Path(d), wait_s=2,
+                                        proxied={**self.proxied, "to": f"http://{HOST}:9"}).start()
+            try:
+                page = client.request(HOST, gone.port, gone.pin, "GET", "/pair").body.decode()
+                code = "".join(re.search(r'class="typed code">([0-9]{3}) ([0-9]{3})<', page).groups())
+                app = client.App(HOST, gone.port)
+                self.assertEqual(app.pair(code).status, 201)
+                answer = client.request(HOST, gone.port, gone.pin, "GET", "/chart", headers=self.cookie(app))
+                self.assertEqual(answer.status, 502)
+                self.assertIn("didn't answer", answer.json()["error"])
+            finally:
+                gone.stop()
+
+    def test_a_proxy_config_that_cant_be_used_is_refused(self):
+        for bad in ({"to": "ftp://host"}, {"to": "http://host:8000", "buttons": []},
+                    {"to": "http://host:8000", "buttons": [{"id": "Home", "label": "Home", "icon": "home", "path": "/"}]},
+                    {"to": "http://host:8000", "buttons": [{"id": "home", "label": "Home", "icon": "home", "path": "//x"}]}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                server.check_proxy(bad)
+
+
 def png(modules: list[list[bool]], scale: int = 8, border: int = 4) -> bytes:
     """A QR's modules as a black-and-white PNG, for a scanner to read."""
     side = (len(modules) + 2 * border) * scale
