@@ -10,11 +10,20 @@ key.
 - **Its key.** It serves over TLS with an RSA key of its own, made at its first start and kept in
   its state folder. Its certificate is made again at every start over the same key, so a paired
   app keeps trusting it. `selfsigned.py` makes both with the standard library alone.
-- **Pairing,** at `/.well-known/viewer/pair`, with a 6-digit code that its terminal shows. The code
-  is good once, for 5 minutes, and ends after 5 wrong tries. It keeps each device by its token's
-  hash, never the token.
+- **Its pairing page,** at `/`, to anyone who asks. It shows the server's name and a 6-digit code,
+  as text to type and as a QR of `<name>[:port] <6 digits>` for the app to scan. The QR is drawn
+  in the page, with nothing fetched. The page shows a new code once its code is used or ends.
+  - With `--http-port`, the page is also served over plain http, for a browser. That door serves
+    the page alone; the app always uses https.
+  - The code is kept in memory, and shown only on the page: it's never logged or written down.
+- **Pairing,** at `/.well-known/viewer/pair`, with the code the page shows. The code is good once,
+  for 5 minutes, and ends after 5 wrong tries. It keeps each device by its token's hash, never the
+  token.
 - **Its profile:** three navigation buttons, Home, Pictures and About, each showing one of its
   pages, and a talk button, Assistant.
+  - The pages, at `/home`, `/pictures` and `/about`, are the paired app's alone. The profile's
+    `device_cookie` gives them the device's token as a cookie, and a page asked for without it is
+    refused, with the way to the pairing page.
 - **The agent channel,** a long poll at `/viewer/channel`. Its agent can show a page on the device
   (`show`) or say a line there (`play`).
 - **The talk path,** at `/viewer/talk`. A turn of the person's voice is heard by its ears, and its
@@ -47,17 +56,17 @@ Some of its tests ask for more, and are skipped, saying why, without it:
 
 ## Running it
 
-    python3 example/server.py --name <its name on your network> --listen :: --port 8443
+    python3 example/server.py --name <its name on your network> --listen :: --port 8443 [--http-port 8080]
 
-`--listen ::` takes IPv6 and IPv4 alike. A command that fails on its terminal is said there, and
-the server goes on.
+`--listen ::` takes IPv6 and IPv4 alike. On ports 443 and 80, the name typed needs no port. A
+command that fails on its terminal is said there, and the server goes on.
 
-It shows what to type into the app, such as `In the app, type: example.org:8443, then 482913`.
-Then it takes commands on its terminal:
+Its terminal says where the pairing page is, such as `https://example.org:8443/`. The page shows
+the code; the terminal never does. Then it takes commands on its terminal:
 
 | command | does |
 |---|---|
-| `code` | makes a new pairing code |
+| `code` | makes a new pairing code, and the page shows it |
 | `devices` | lists the paired devices |
 | `show <device> <button> [path]` | shows a page on a device |
 | `say <device> <text>` | says a line on a device |
@@ -120,3 +129,9 @@ The buttons' icons come from GNOME's
 
 So they are in the public domain, and are used here as CC0 allows, with thanks to the GNOME Design
 Team.
+
+## Its QR encoder
+
+`qrcodegen.py` is Project Nayuki's QR Code generator library, under the MIT licence, copied
+unchanged. `qrcodegen.LICENSE` gives its licence and where it came from. It's pure Python, so the
+server still needs nothing installed.

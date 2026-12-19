@@ -26,4 +26,5 @@ Its buttons' icons are from GNOME's
 itself: *"It is liberally licensed (CC0) not to excluding any kind of application, including
 proprietary."* They're in the public domain under
 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/); [example/README.md](example/README.md)
-says which icons, and how they're used.
+says which icons, and how they're used. Its pairing page's QR is drawn by Project Nayuki's QR Code
+generator library, which is MIT-licensed ([example/qrcodegen.LICENSE](example/qrcodegen.LICENSE)).

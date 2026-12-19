@@ -20,15 +20,19 @@ import io
 import json
 import math
 import os
+import re
+import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import wave
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -315,6 +319,141 @@ class ExampleServerTest(unittest.TestCase):
                 check("features.schema.json#/$defs/talk_answer", app.press("assistant", tone(0.2)).json())
             finally:
                 usual.stop()
+
+
+class PairingPageTest(unittest.TestCase):
+    """The pairing page: shown to anyone at / on both doors, its QR as the design says, a new code once
+    one is used or ends, and the app's own pages kept to the paired app."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.state = tempfile.TemporaryDirectory(prefix="example-server-")
+        cls.server = server.ExampleServer(HOST, HOST, 0, Path(cls.state.name), wait_s=2, http_port=0).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.state.cleanup()
+
+    def tls(self, path: str, headers: dict | None = None) -> client.Answer:
+        return client.request(HOST, self.server.port, self.server.pin, "GET", path, headers=headers)
+
+    def plain(self, method: str, path: str) -> tuple[int, str, bytes]:
+        conn = http.client.HTTPConnection(HOST, self.server.http_port, timeout=10)
+        try:
+            conn.request(method, path, body=b"{}" if method == "POST" else None)
+            answer = conn.getresponse()
+            return answer.status, answer.headers.get("Content-Type", ""), answer.read()
+        finally:
+            conn.close()
+
+    def code_on(self, page: bytes) -> str:
+        found = re.search(r'class="typed code">(\d{3}) (\d{3})<', page.decode())
+        self.assertIsNotNone(found, "the page shows the code as text")
+        return found.group(1) + found.group(2)
+
+    def test_the_pairing_page_is_shown_without_the_credential_on_both_doors(self):
+        over_tls = self.tls("/")
+        self.assertEqual(over_tls.status, 200)
+        self.assertTrue(over_tls.headers["Content-Type"].startswith("text/html"))
+        status, kind, over_plain = self.plain("GET", "/")
+        self.assertEqual((status, kind.split(";")[0]), (200, "text/html"))
+        for page in (over_tls.body, over_plain):
+            text = page.decode()
+            self.assertIn(f'class="typed">{self.server.typed_name()}<', text)
+            self.assertIn("<svg", text)
+            self.assertRegex(text, r"for (\d+ more minutes|1 more minute|less than a minute)")
+            self.assertNotRegex(text, r'(src|href)="(https?:)?//', "the page fetches nothing from elsewhere")
+        self.assertEqual(self.code_on(over_tls.body), self.code_on(over_plain), "both doors show the same code")
+
+    def test_the_qr_holds_the_name_and_the_code_as_the_design_says(self):
+        page = self.tls("/").body.decode()
+        code = self.code_on(page.encode())
+        text = self.server.qr_text(code)
+        self.assertRegex(text, r"^[A-Za-z0-9.-]+(:[0-9]{1,5})? [0-9]{6}$")
+        self.assertEqual(text, f"{self.server.typed_name()} {code}")
+        self.assertIn(server.qr_svg(server.qr_modules(text)), page)
+        on_443 = server.ExampleServer("example.org", HOST, 0)
+        on_443.port = 443
+        self.assertEqual(on_443.qr_text("482913"), "example.org 482913", "no port when it's 443")
+
+    def test_a_qr_scanner_reads_the_name_and_the_code(self):
+        decoder = shutil.which("zbarimg")
+        if decoder is None:
+            if os.environ.get("VIEWER_CHECK") == "1":
+                self.fail("the check has no QR decoder (zbarimg)")
+            self.skipTest("no QR decoder here: zbarimg, from zbar-tools, reads the QR")
+        text = "example.org:8443 482913"
+        with tempfile.TemporaryDirectory() as d:
+            picture = Path(d, "qr.png")
+            picture.write_bytes(png(server.qr_modules(text)))
+            read = subprocess.run([decoder, "--raw", "-q", str(picture)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(read.stdout.strip(), text, read.stderr)
+
+    def test_a_used_or_ended_code_gives_a_new_qr(self):
+        first = self.code_on(self.tls("/").body)
+        generation = self.tls(server.PAIRING_STATE).json()["generation"]
+        self.assertEqual(client.App(HOST, self.server.port).pair(first).status, 201)
+        state = self.tls(server.PAIRING_STATE).json()
+        self.assertEqual(state["left_s"], 0, "the page learns the code was used")
+        self.assertNotIn("code", json.dumps(state), "the state never holds the code")
+        second = self.code_on(self.tls("/").body)
+        self.assertNotEqual(second, first)
+        self.assertGreater(self.tls(server.PAIRING_STATE).json()["generation"], generation)
+        self.server.code._until = time.monotonic() - 1
+        self.assertEqual(self.tls(server.PAIRING_STATE).json()["left_s"], 0, "the page learns the code ended")
+        third = self.code_on(self.tls("/").body)
+        self.assertNotIn(third, (first, second))
+
+    def test_the_apps_pages_need_the_credential(self):
+        app = client.App(HOST, self.server.port)
+        self.assertEqual(app.pair(self.code_on(self.tls("/").body)).status, 201)
+        cookie = app.profile["features"]["device_cookie"]
+        self.assertEqual(cookie["name"], server.DEVICE_COOKIE)
+        for b in app.profile["buttons"]:
+            if b["kind"] != "page":
+                continue
+            self.assertIn(b["path"], cookie["paths"])
+            refused = self.tls(b["path"])
+            self.assertEqual(refused.status, 401, b["path"])
+            self.assertIn(b'href="/"', refused.body, "a refused page shows the way to the pairing page")
+            self.assertEqual(self.tls(b["path"], {"Cookie": f"{server.DEVICE_COOKIE}=not-a-token"}).status, 401)
+            self.assertEqual(self.tls(b["path"], {"Cookie": f"{server.DEVICE_COOKIE}={app.token}"}).status, 200)
+            self.assertEqual(app.get(b["path"]).status, 200)
+        self.assertNotIn("/", cookie["paths"], "the pairing page never meets the app's pages")
+
+    def test_the_plain_door_serves_the_pairing_page_alone(self):
+        for method, path in (("GET", "/home"), ("GET", "/icons/go-home.png"),
+                             ("GET", f"{client.WELL_KNOWN}/profile"), ("POST", f"{client.WELL_KNOWN}/pair")):
+            status, _, body = self.plain(method, path)
+            self.assertEqual(status, 404, path)
+            self.assertIn("over https", json.loads(body)["fix"])
+
+    def test_the_code_is_never_logged(self):
+        with self.assertLogs("example", "INFO") as logged:
+            code = self.server.new_code()
+            self.tls("/")
+        self.assertNotIn(code, "\n".join(logged.output))
+
+
+def png(modules: list[list[bool]], scale: int = 8, border: int = 4) -> bytes:
+    """A QR's modules as a black-and-white PNG, for a scanner to read."""
+    side = (len(modules) + 2 * border) * scale
+    rows = []
+    for y in range(side):
+        my = y // scale - border
+        row = bytearray([0])
+        for x in range(side):
+            mx = x // scale - border
+            dark = 0 <= my < len(modules) and 0 <= mx < len(modules) and modules[my][mx]
+            row.append(0 if dark else 255)
+        rows.append(bytes(row))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
 
 
 def pinned_connection(port: int, pin: str, host: str = HOST) -> http.client.HTTPSConnection:
@@ -683,7 +822,8 @@ class TerminalAndEnginesChoiceTest(unittest.TestCase):
                 polling.set()
                 poller.join(5)
                 said = "\n".join(logged.output)
-                self.assertIn("In the app, type:", said)
+                self.assertIn("A new pairing code is on the pairing page: https://", said)
+                self.assertNotIn(ours.code.shown()[0], said, "the code is never logged")
                 self.assertIn(f"{device} Example iPad (ipad)", said)
                 self.assertIn("'data': {'button': 'about', 'url': '/about'}", said)
                 self.assertIn("'result': 'played'", said)

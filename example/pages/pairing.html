@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Without script, the page asks again now and then. -->
+<meta http-equiv="refresh" content="30">
+<title>Pair with Example Server</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 32rem; padding: 0 1rem;
+         color: #241f31; background: #f6f5f4; text-align: center; }
+  svg { width: min(80vw, 20rem); height: auto; background: #fff; }
+  .typed { font-size: 1.6rem; font-weight: 600; margin: 0.4rem 0; overflow-wrap: anywhere; }
+  .code { font-size: 2.4rem; letter-spacing: 0.2rem; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Pair with Example Server</h1>
+<p>In the app, scan this code, or type the server's name and the code beside it.</p>
+$qr
+<p>The server's name</p>
+<p class="typed">$name</p>
+<p>The code</p>
+<p class="typed code">$code</p>
+<p>It works once, <span id="left">$left</span>. A new code shows here when it's used or it ends.</p>
+<script>
+  // Asks the server which code is out, and shows another once this one is used or ends.
+  const shown = $generation;
+  function words(s) {
+    const m = Math.floor(s / 60);
+    return s < 60 ? "for less than a minute" : m === 1 ? "for 1 more minute" : "for " + m + " more minutes";
+  }
+  async function look() {
+    try {
+      const state = await (await fetch("/pairing-state", {cache: "no-store"})).json();
+      if (state.generation !== shown || state.left_s <= 0) { location.reload(); return; }
+      document.getElementById("left").textContent = words(state.left_s);
+    } catch (e) {}
+    setTimeout(look, 2000);
+  }
+  setTimeout(look, 2000);
+</script>
+</body>
+</html>

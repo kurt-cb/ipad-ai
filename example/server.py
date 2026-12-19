@@ -1,16 +1,17 @@
 """Example Server: a small server that the app pairs with and makes its own.
 
 It serves, over TLS with a key of its own:
-- pairing under /.well-known/viewer/, with a 6-digit code shown on its own screen (here, its
-  terminal);
+- its pairing page at /, showing its name and a 6-digit code as text and as a QR; with --http-port
+  the page is also served over plain http, for browsers;
+- pairing under /.well-known/viewer/, with the code the page shows;
 - a profile with three navigation buttons (Home, Pictures, About) and a talk button (Assistant);
-- the pages those buttons show, and their icons;
+- the pages those buttons show, to the paired app alone, and their icons;
 - the agent channel, a long poll, by which an agent shows a page or says a line on the device;
 - the talk path, which hears a turn of the person's voice; the agent answers it aloud.
 
 Run it, and type commands for the paired app on its terminal:
 
-    python3 server.py [--name NAME] [--listen ADDRESS] [--port N] [--state DIR]
+    python3 server.py [--name NAME] [--listen ADDRESS] [--port N] [--http-port N] [--state DIR]
                       [--voice auto|chime|piper|cloud] [--ears auto|none|vosk|cloud]
                       [--piper-voice FILE] [--vosk-model DIR]
 
@@ -27,6 +28,8 @@ import argparse
 import contextlib
 import hashlib
 import hmac
+import html
+import http.cookies
 import http.server
 import json
 import logging
@@ -41,8 +44,10 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import qrcodegen
 import selfsigned
 import speech
+from string import Template
 
 HERE = Path(__file__).resolve().parent
 WELL_KNOWN = "/.well-known/viewer"
@@ -63,7 +68,10 @@ MAX_OPEN_TURNS = 4
 BODY_READ_S = 10
 MAX_SOUNDS = 200
 MAX_RESULTS = 200
-PAGES = {"/": "index.html", "/pictures": "pictures.html", "/about": "about.html"}
+PAGES = {"/home": "index.html", "/pictures": "pictures.html", "/about": "about.html"}
+PAIRING_PAGE = "/"
+PAIRING_STATE = "/pairing-state"
+DEVICE_COOKIE = "example_device"
 ICON_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
 TURN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 EPOCH_AFTER = re.compile(r"^[0-9]{1,18}$")
@@ -90,7 +98,8 @@ class Refusal(Exception):
 
 
 def make_profile(wait_s: int) -> dict:
-    """Example Server's profile: three pages, a talk button, the channel and the voice."""
+    """Example Server's profile: three pages, given the device's token as a cookie, a talk button,
+    the channel and the voice."""
     return {
         "viewer": 1,
         "min_app": "0.1.0",
@@ -98,7 +107,7 @@ def make_profile(wait_s: int) -> dict:
         "icon": "/icons/go-home.png",
         "theme": {"bar": "#241F31", "text": "#F6F5F4", "accent": "#62A0EA"},
         "buttons": [
-            {"id": "home", "kind": "page", "label": "Home", "icon": "/icons/go-home.png", "path": "/",
+            {"id": "home", "kind": "page", "label": "Home", "icon": "/icons/go-home.png", "path": "/home",
              "start": True},
             {"id": "pictures", "kind": "page", "label": "Pictures", "icon": "/icons/image.png",
              "path": "/pictures"},
@@ -108,6 +117,7 @@ def make_profile(wait_s: int) -> dict:
              "target": "assistant"},
         ],
         "features": {
+            "device_cookie": {"name": DEVICE_COOKIE, "paths": sorted(PAGES)},
             "channel": {"path": CHANNEL, "wait_s": wait_s},
             "talk": {"path": TALK},
             "voice": {},
@@ -171,8 +181,8 @@ class Devices:
 
 
 class Code:
-    """The pairing code on the server's screen: good once, for its life (5 minutes unless the server is
-    given another), and ended by 5 wrong tries."""
+    """The pairing code on the server's screen, its pairing page: good once, for its life (5 minutes
+    unless the server is given another), and ended by 5 wrong tries. It's kept in memory alone."""
 
     def __init__(self, life_s: float = CODE_LIFE_S):
         self.life_s = life_s
@@ -180,13 +190,33 @@ class Code:
         self._code: str | None = None
         self._until = 0.0
         self._wrong = 0
+        # Counts the codes made, so the page knows when another is out.
+        self.generation = 0
 
     def new(self) -> str:
         with self._lock:
-            self._code = f"{secrets.randbelow(10 ** 6):06d}"
-            self._until = time.monotonic() + self.life_s
-            self._wrong = 0
-            return self._code
+            return self._new()
+
+    def _new(self) -> str:
+        self._code = f"{secrets.randbelow(10 ** 6):06d}"
+        self._until = time.monotonic() + self.life_s
+        self._wrong = 0
+        self.generation += 1
+        return self._code
+
+    def shown(self) -> tuple[str, float, int]:
+        """The code the pairing page shows, its seconds left and its generation: a new one when the last
+        was used or ended."""
+        with self._lock:
+            if self._code is None or time.monotonic() > self._until:
+                self._new()
+            return self._code, self._until - time.monotonic(), self.generation
+
+    def state(self) -> tuple[int, float]:
+        """Which code is out, and its seconds left, 0 once it's used or ended. Never the code."""
+        with self._lock:
+            left = self._until - time.monotonic() if self._code is not None else 0.0
+            return self.generation, max(0.0, left)
 
     def redeem(self, typed: object) -> None:
         if not isinstance(typed, str) or not re.fullmatch(r"[0-9 -]{6,20}", typed.strip()):
@@ -237,10 +267,13 @@ class ExampleServer:
 
     def __init__(self, name: str = "localhost", listen: str = "127.0.0.1", port: int = 0,
                  state: Path | None = None, voice=None, ears=None, wait_s: int = 25,
-                 code_life_s: float = CODE_LIFE_S):
+                 code_life_s: float = CODE_LIFE_S, http_port: int | None = None):
         self.name = name
         self.listen = listen
         self.wanted_port = port
+        # The plain-http door for browsers, which serves the pairing page alone; None for none.
+        self.wanted_http_port = http_port
+        self.http_port = 0
         self.state_dir = Path(state) if state else HERE / ".state"
         self.voice = voice or speech.ChimeVoice()
         self.ears = ears or speech.DeafEars()
@@ -265,6 +298,7 @@ class ExampleServer:
         self._lock = threading.Lock()
         self._stopping = False
         self._httpd: _Server | None = None
+        self._plain: _Server | None = None
 
     # -- life --------------------------------------------------------------------------------------
 
@@ -280,7 +314,13 @@ class ExampleServer:
                                                  do_handshake_on_connect=False)
         self.port = self._httpd.server_address[1]
         threading.Thread(target=self._httpd.serve_forever, name="example-server", daemon=True).start()
+        if self.wanted_http_port is not None:
+            self._plain = _Server((self.listen, self.wanted_http_port), _PlainHandler)
+            self._plain.example = self
+            self.http_port = self._plain.server_address[1]
+            threading.Thread(target=self._plain.serve_forever, name="example-pairing-page", daemon=True).start()
         log.info("Example Server on port %d, its key %s", self.port, self.pin)
+        log.info("Its pairing page: %s", ", ".join(self.pairing_urls()))
         return self
 
     def stop(self) -> None:
@@ -288,19 +328,43 @@ class ExampleServer:
         for ch in list(self._channels.values()):
             with ch.cond:
                 ch.cond.notify_all()
-        if self._httpd:
-            self._httpd.shutdown()
-            self._httpd.server_close()
+        for door in (self._httpd, self._plain):
+            if door:
+                door.shutdown()
+                door.server_close()
 
     def typed_name(self) -> str:
         """What a person types into the app: the server's name, with its port unless it's 443."""
         return self.name if self.port == 443 else f"{self.name}:{self.port}"
 
+    def pairing_urls(self) -> list[str]:
+        """Where a browser finds the pairing page."""
+        urls = [f"https://{self.typed_name()}/"]
+        if self._plain:
+            urls.append(f"http://{self.name}/" if self.http_port == 80 else f"http://{self.name}:{self.http_port}/")
+        return urls
+
     def new_code(self) -> str:
-        """A new pairing code, as the server's screen shows it."""
+        """A new pairing code, shown on the pairing page. The code itself is never logged."""
         code = self.code.new()
-        log.info("In the app, type: %s, then %s", self.typed_name(), code)
+        log.info("A new pairing code is on the pairing page: %s", ", ".join(self.pairing_urls()))
         return code
+
+    def qr_text(self, code: str) -> str:
+        """What the pairing page's QR holds, as the design says: `<name>[:port] <6 digits>`."""
+        return f"{self.typed_name()} {code}"
+
+    def pairing_page(self) -> bytes:
+        """The pairing page: the server's name and its current code, as text and as a QR."""
+        code, left, generation = self.code.shown()
+        page = Template((HERE / "pages" / "pairing.html").read_text(encoding="utf-8"))
+        return page.substitute(qr=qr_svg(qr_modules(self.qr_text(code))), name=html.escape(self.typed_name()),
+                               code=f"{code[:3]} {code[3:]}", left=left_words(left),
+                               generation=generation).encode()
+
+    def pairing_state(self) -> dict:
+        generation, left = self.code.state()
+        return {"generation": generation, "left_s": int(left)}
 
     def remove(self, device_id: str) -> bool:
         """Remove a paired device: its token is refused from now on, and its channel goes."""
@@ -639,6 +703,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             raise Refusal(400, "The body isn't JSON.") from None
 
+    def _page_device(self) -> dict | None:
+        """The paired device a page is asked for by: its token as a Bearer, or as the device cookie."""
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(self.headers.get("Cookie", ""))
+            except http.cookies.CookieError:
+                return None
+            token = jar[DEVICE_COOKIE].value if DEVICE_COOKIE in jar else ""
+        return self.server.example.devices.who(token) if token else None
+
     def _device(self) -> dict:
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.startswith("Bearer ") else ""
@@ -657,7 +734,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         path = url.path
         query = dict(urllib.parse.parse_qsl(url.query))
         get = self.command in ("GET", "HEAD")
+        if get and path == PAIRING_PAGE:
+            return self._send(200, ex.pairing_page(), "text/html; charset=utf-8")
+        if get and path == PAIRING_STATE:
+            return self._json(200, ex.pairing_state())
         if get and path in PAGES:
+            if self._page_device() is None:
+                return self._send(401, PAGE_REFUSED, "text/html; charset=utf-8")
             return self._send(200, (HERE / "pages" / PAGES[path]).read_bytes(), "text/html; charset=utf-8")
         if get and path.startswith("/icons/"):
             return self._icon(path[len("/icons/"):])
@@ -748,6 +831,55 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = _handle
 
 
+class _PlainHandler(_Handler):
+    """The plain-http door, for a browser on the network: the pairing page alone. The app always
+    uses the TLS door."""
+
+    def setup(self) -> None:
+        self.request.settimeout(HANDSHAKE_S + 60)
+        http.server.BaseHTTPRequestHandler.setup(self)
+
+    def _route(self) -> None:
+        ex = self.server.example
+        path = urllib.parse.urlsplit(self.path).path
+        get = self.command in ("GET", "HEAD")
+        if get and path == PAIRING_PAGE:
+            return self._send(200, ex.pairing_page(), "text/html; charset=utf-8")
+        if get and path == PAIRING_STATE:
+            return self._json(200, ex.pairing_state())
+        raise Refusal(404, "Only the pairing page is served over plain http, at /.",
+                      "The app talks to this server over https.")
+
+
+PAGE_REFUSED = (b"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>For the paired app</title>"
+                b"</head><body><p>This page is for the app paired with this server.</p>"
+                b"<p>To pair, open <a href=\"/\">the pairing page</a>.</p></body></html>")
+
+
+def qr_modules(text: str) -> list[list[bool]]:
+    """A QR of `text`, at error correction level M, as rows of dark (True) and light modules."""
+    qr = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
+    return [[qr.get_module(x, y) for x in range(qr.get_size())] for y in range(qr.get_size())]
+
+
+def qr_svg(modules: list[list[bool]], border: int = 4) -> str:
+    """A QR drawn as an SVG, with the quiet border a scanner needs."""
+    side = len(modules) + 2 * border
+    dark = "".join(f"M{x + border},{y + border}h1v1h-1z" for y, row in enumerate(modules)
+                   for x, on in enumerate(row) if on)
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {side} {side}" shape-rendering="crispEdges" '
+            f'role="img" aria-label="The pairing QR code"><rect width="{side}" height="{side}" fill="#fff"/>'
+            f'<path d="{dark}" fill="#000"/></svg>')
+
+
+def left_words(seconds: float) -> str:
+    """How long a code has left, in words, as the page says it."""
+    minutes = int(seconds // 60)
+    if seconds < 60:
+        return "for less than a minute"
+    return "for 1 more minute" if minutes == 1 else f"for {minutes} more minutes"
+
+
 def _voice_and_ears(voice: str, ears: str, piper_voice: str, vosk_model: str):
     """The voice and ears asked for; with auto, the no-account engines that are installed, else the stand-ins."""
     key = os.environ.get("EXAMPLE_GOOGLE_API_KEY", "")
@@ -801,6 +933,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name", default="localhost", help="the name a person types into the app")
     p.add_argument("--listen", default="127.0.0.1", help="the address to listen on (:: for every address)")
     p.add_argument("--port", type=int, default=8443)
+    p.add_argument("--http-port", type=int, default=None,
+                   help="also serve the pairing page over plain http on this port, for browsers")
     p.add_argument("--state", type=Path, default=HERE / ".state", help="where its key and devices are kept")
     p.add_argument("--voice", choices=["auto", "chime", "piper", "cloud"], default="auto")
     p.add_argument("--ears", choices=["auto", "none", "vosk", "cloud"], default="auto")
@@ -811,7 +945,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     voice, ears = _voice_and_ears(args.voice, args.ears, args.piper_voice, args.vosk_model)
-    server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears).start()
+    server = ExampleServer(args.name, args.listen, args.port, args.state, voice, ears,
+                           http_port=args.http_port).start()
     log.info("Its voice: %s. Its ears: %s.", voice.name, ears.name)
     server.new_code()
     log.info(HELP)
